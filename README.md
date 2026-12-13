@@ -97,15 +97,12 @@ from raguard.exceptions import CanaryTokenDetected
 canary_callback = RAGuardLangChainCallback(session_id="user_123_session")
 
 # 2. Add to your chain/LLM
-llm = ChatOpenAI(
-    model="gpt-4",
-    callbacks=[canary_callback]
-)
+llm = ChatOpenAI(model="gpt-4", callbacks=[canary_callback])
 
 chain = RetrievalQA.from_chain_type(
     llm=llm,
     retriever=retriever,
-    callbacks=[canary_callback]  # Injects token into retriever end
+    callbacks=[canary_callback],  # Injects token into retriever end
 )
 
 # 3. Run and handle exfiltration attempts
@@ -130,7 +127,7 @@ postprocessor = RAGuardLlamaIndexPostprocessor(session_id="user_123_session")
 # 2. Setup the query engine
 query_engine = RetrieverQueryEngine(
     retriever=retriever,
-    node_postprocessors=[postprocessor]  # Injects token into retrieved nodes
+    node_postprocessors=[postprocessor],  # Injects token into retrieved nodes
 )
 
 # 3. Query, manually scan the output, then clear the session
@@ -159,8 +156,8 @@ app.add_middleware(
     RAGuardFastAPIMiddleware,
     middleware=canary,
     inject_paths=[r"^/api/retrieve"],  # Endpoints returning retrieved context
-    scan_paths=[r"^/api/generate"],    # Endpoints returning LLM generations
-    session_header="X-Session-ID",     # Header to extract session IDs
+    scan_paths=[r"^/api/generate"],  # Endpoints returning LLM generations
+    session_header="X-Session-ID",  # Header to extract session IDs
 )
 ```
 
