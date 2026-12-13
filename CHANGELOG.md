@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- FastAPI `inject_fields` option (planned to default to `("text", "content", "page_content")` in 2.0).
+- Python 3.13 in CI test matrix.
+- `pip-audit` CI job and Dependabot configuration.
+
+### Fixed
+
+- Encoded canaries inside prose are now detected.
+- Webhook targets are resolved via DNS and redirects are refused.
+- FastAPI streaming no longer leaks canary prefixes, alerts on mid-stream hits, detects stealth tokens split across byte chunks, and honors `fail_open`.
+- README FastAPI stealth quickstart (`token_length=16`).
+- Project URLs in `pyproject.toml`, `README.md`, and `docs/release-notes-v1.0.0.md` updated to `raguard-security`.
+- `clear_session()` method on `RAGuardLlamaIndexPostprocessor`.
+
+### Planned for 2.0
+
+- `inject_fields` in `RAGuardFastAPIMiddleware` defaults to `("text", "content", "page_content")`.
+
 ## [1.0.0] - 2026-06-19
 
 ### Added

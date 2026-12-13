@@ -50,12 +50,12 @@ if not middleware.is_safe("session_123", llm_response):
 - `decode_response` defaults to `False` for performance — enable it to catch encoded bypass attempts
 - `InMemoryTokenStore` is single-process only — use `RedisTokenStore` for multi-worker deployments
 - Stealth mode (zero-width tokens) may be stripped by some LLM APIs during tokenization
-- Semantic paraphrasing attacks are out of scope by design — see the [threat model](https://github.com/harshaygadekar/raguard#-threat-model--known-limitations)
+- Semantic paraphrasing attacks are out of scope by design — see the [threat model](https://github.com/harshaygadekar/raguard-security#-threat-model--known-limitations)
 
 ## Links
 
-- [Documentation](https://github.com/harshaygadekar/raguard#readme)
+- [Documentation](https://github.com/harshaygadekar/raguard-security#readme)
 - [PyPI](https://pypi.org/project/raguard-security/)
-- [Changelog](https://github.com/harshaygadekar/raguard/blob/main/CHANGELOG.md)
-- [Contributing](https://github.com/harshaygadekar/raguard/blob/main/CONTRIBUTING.md)
-- [Security Policy](https://github.com/harshaygadekar/raguard/blob/main/SECURITY.md)
+- [Changelog](https://github.com/harshaygadekar/raguard-security/blob/main/CHANGELOG.md)
+- [Contributing](https://github.com/harshaygadekar/raguard-security/blob/main/CONTRIBUTING.md)
+- [Security Policy](https://github.com/harshaygadekar/raguard-security/blob/main/SECURITY.md)
