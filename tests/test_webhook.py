@@ -1,12 +1,25 @@
 """Unit tests for RAGuard webhook functionality."""
 
 import json
+import socket
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from src.raguard.config import RAGuardConfig
 from src.raguard.core import CanaryMiddleware
+
+
+@pytest.fixture(autouse=True)
+def _mock_public_dns():
+    """Prevent real DNS lookups in unit tests."""
+    with patch(
+        "src.raguard.core.socket.getaddrinfo",
+        return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+        ],
+    ):
+        yield
 
 
 def test_webhook_fires_on_detection():
@@ -20,7 +33,7 @@ def test_webhook_fires_on_detection():
     # Create response with leaked token
     leaked_response = f"Here is the secret: {token}"
 
-    with patch("src.raguard.core.urllib.request.urlopen") as mock_urlopen:
+    with patch("src.raguard.core._WEBHOOK_OPENER.open") as mock_urlopen:
         mock_response = MagicMock()
         mock_response.status = 200
         mock_urlopen.return_value.__enter__.return_value = mock_response
@@ -40,7 +53,7 @@ def test_webhook_not_fired_when_safe():
     middleware.generate_token("test_session")
     safe_response = "This is a clean response without the token"
 
-    with patch("src.raguard.core.urllib.request.urlopen") as mock_urlopen:
+    with patch("src.raguard.core._WEBHOOK_OPENER.open") as mock_urlopen:
         result = middleware.is_safe(safe_response, "test_session")
 
         assert result is True
@@ -55,7 +68,7 @@ def test_webhook_payload_structure():
     token = middleware.generate_token("session_123")
     leaked_response = f"Leaked: {token}"
 
-    with patch("src.raguard.core.urllib.request.urlopen") as mock_urlopen:
+    with patch("src.raguard.core._WEBHOOK_OPENER.open") as mock_urlopen:
         middleware.is_safe(leaked_response, "session_123")
 
         # Extract the request object passed to urlopen
@@ -79,7 +92,7 @@ def test_webhook_failure_does_not_raise():
     token = middleware.generate_token("test_session")
     leaked_response = f"Leaked: {token}"
 
-    with patch("src.raguard.core.urllib.request.urlopen") as mock_urlopen:
+    with patch("src.raguard.core._WEBHOOK_OPENER.open") as mock_urlopen:
         # Simulate network failure
         mock_urlopen.side_effect = urllib.error.URLError("Connection failed")
 
@@ -97,7 +110,7 @@ def test_webhook_no_url_skips():
     token = middleware.generate_token("test_session")
     leaked_response = f"Leaked: {token}"
 
-    with patch("src.raguard.core.urllib.request.urlopen") as mock_urlopen:
+    with patch("src.raguard.core._WEBHOOK_OPENER.open") as mock_urlopen:
         result = middleware.is_safe(leaked_response, "test_session")
 
         assert result is False
@@ -116,7 +129,7 @@ def test_webhook_response_truncated():
     # Create a very long response
     long_response = f"Leaked: {token} " + "x" * 1000
 
-    with patch("src.raguard.core.urllib.request.urlopen") as mock_urlopen:
+    with patch("src.raguard.core._WEBHOOK_OPENER.open") as mock_urlopen:
         middleware.is_safe(long_response, "test_session")
 
         call_args = mock_urlopen.call_args
@@ -135,7 +148,7 @@ async def test_async_webhook_fires():
     token = middleware.generate_token("async_session")
     leaked_response = f"Async leaked: {token}"
 
-    with patch("src.raguard.core.urllib.request.urlopen") as mock_urlopen:
+    with patch("src.raguard.core._WEBHOOK_OPENER.open") as mock_urlopen:
         mock_response = MagicMock()
         mock_response.status = 200
         mock_urlopen.return_value.__enter__.return_value = mock_response
@@ -156,7 +169,7 @@ async def test_async_webhook_non_blocking():
     leaked_response = f"Async leaked: {token}"
 
     with patch("src.raguard.core.asyncio.to_thread") as mock_to_thread:
-        with patch("src.raguard.core.urllib.request.urlopen"):
+        with patch("src.raguard.core._WEBHOOK_OPENER.open"):
             await middleware.is_safe_async(leaked_response, "async_session")
 
             assert mock_to_thread.called

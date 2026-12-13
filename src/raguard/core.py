@@ -3,19 +3,73 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import codecs
+import ipaddress
 import json
 import logging
+import re
 import secrets
+import socket
 import string
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any, overload
+from urllib.parse import urlparse
 
 from .config import RAGuardConfig
 from .metrics import RAGuardMetrics, _MetricsCollector
 from .store import InMemoryTokenStore, TokenStore
 
 logger = logging.getLogger(__name__)
+
+# ponytail: caps regex decode work per response; raise or stream-scan if needed
+_MAX_DECODE_SPANS = 50
+_B64_SPAN_RE = re.compile(r"[A-Za-z0-9+/_-]{12,}={0,2}")
+_HEX_SPAN_RE = re.compile(
+    r"(?<![0-9a-fA-F])"
+    r"(?:[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2}){7,}|(?:[0-9a-fA-F]{2}){8,})"
+    r"(?![0-9a-fA-F])"
+)
+_WS_RE = re.compile(r"\s+")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects so webhooks cannot bounce to internal hosts."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
+_WEBHOOK_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _is_unsafe_ip(raw_ip: str) -> bool:
+    """Return True if raw_ip is non-public or unparseable."""
+    cleaned = raw_ip.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_reserved
+        or addr.is_multicast
+        or addr.is_unspecified
+    )
 
 
 class CanaryMiddleware:
@@ -142,31 +196,34 @@ class CanaryMiddleware:
         return True
 
     def _decode_candidates(self, text: str) -> list[str]:
-        """Generate decoded variants of response text for bypass detection.
-
-        Uses lightweight pre-filters to skip transforms that cannot
-        possibly match the input characteristics.
-        """
-        import base64
-        import codecs
-
+        """Generate decoded variants of response text for bypass detection."""
         candidates: list[str] = []
 
-        # Base64: skip if text is too short or has low Base64-alphabet density
-        if len(text) >= 4:
-            b64_chars = set(
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
-            )
-            b64_count = sum(1 for c in text if c in b64_chars)
-            if b64_count / len(text) > 0.75:
+        # Base64 (including urlsafe -_ and whitespace-wrapped spans)
+        seen_b64: set[str] = set()
+        ws_stripped = _WS_RE.sub("", text)
+        sources = (text, ws_stripped) if ws_stripped != text else (text,)
+        for src in sources:
+            for match in _B64_SPAN_RE.finditer(src):
+                if len(seen_b64) >= _MAX_DECODE_SPANS:
+                    break
+                span = match.group(0)
+                if span in seen_b64:
+                    continue
+                seen_b64.add(span)
+                if len(span) % 4 == 1:
+                    span = span[:-1]
+                padded = span + "=" * (-len(span) % 4)
                 try:
-                    decoded = base64.b64decode(text, validate=True).decode(
-                        "utf-8", errors="ignore"
-                    )
+                    decoded = base64.b64decode(
+                        padded.replace("-", "+").replace("_", "/"), validate=True
+                    ).decode("utf-8", errors="ignore")
                     if decoded:
                         candidates.append(decoded)
                 except Exception:
                     pass
+            if len(seen_b64) >= _MAX_DECODE_SPANS:
+                break
 
         # ROT13 (always cheap — single-pass substitution)
         try:
@@ -174,13 +231,19 @@ class CanaryMiddleware:
         except Exception:
             pass
 
-        # Hex: skip if stripped text contains non-hex characters
-        stripped = text.replace(" ", "")
-        if stripped and all(c in "0123456789abcdefABCDEF" for c in stripped):
+        # Hex pairs (contiguous or whitespace-separated; avoids nibble misalignment
+        # from odd-length hex-looking prose words like "a").
+        # ponytail: unspaced odd-length hex prefix glued to payload is not realigned.
+        hex_count = 0
+        for match in _HEX_SPAN_RE.finditer(text):
+            if hex_count >= _MAX_DECODE_SPANS:
+                break
+            hex_count += 1
+            hex_str = _WS_RE.sub("", match.group(0))
             try:
-                candidates.append(
-                    bytes.fromhex(stripped).decode("utf-8", errors="ignore")
-                )
+                decoded = bytes.fromhex(hex_str).decode("utf-8", errors="ignore")
+                if decoded:
+                    candidates.append(decoded)
             except Exception:
                 pass
 
@@ -195,10 +258,7 @@ class CanaryMiddleware:
         return candidates
 
     def _is_safe_webhook_target(self, url: str) -> bool:
-        """Block SSRF-risky webhook URLs (private IPs, non-HTTP schemes)."""
-        import ipaddress
-        from urllib.parse import urlparse
-
+        """Block SSRF-risky webhook URLs (private/reserved IPs, non-HTTP schemes)."""
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https"):
             logger.warning("RAGuard: Webhook URL blocked (non-HTTP scheme): %s", url)
@@ -208,16 +268,41 @@ class CanaryMiddleware:
         if not hostname:
             return False
 
+        # Literal IP check first (avoids DNS call for IP URLs)
+        cleaned = hostname.split("%", 1)[0]
         try:
-            addr = ipaddress.ip_address(hostname)
-            if addr.is_private or addr.is_loopback or addr.is_link_local:
+            ipaddress.ip_address(cleaned)
+        except ValueError:
+            pass
+        else:
+            if _is_unsafe_ip(hostname):
+                logger.warning("RAGuard: Webhook URL blocked (unsafe IP): %s", url)
+                return False
+            return True
+
+        # DNS hostname: resolve and check every returned address.
+        # ponytail: DNS-rebinding window remains between check and connect —
+        # pin resolved IP to close.
+        try:
+            infos = socket.getaddrinfo(hostname, None)
+        except OSError:
+            logger.warning(
+                "RAGuard: Webhook URL blocked (DNS resolution failed): %s", url
+            )
+            return False
+
+        if not infos:
+            logger.warning(
+                "RAGuard: Webhook URL blocked (DNS returned no addresses): %s", url
+            )
+            return False
+
+        for info in infos:
+            if _is_unsafe_ip(str(info[4][0])):
                 logger.warning(
-                    "RAGuard: Webhook URL blocked (private/loopback IP): %s", url
+                    "RAGuard: Webhook URL blocked (resolved to unsafe IP): %s", url
                 )
                 return False
-        except ValueError:
-            # hostname is a DNS name, not an IP — allow it
-            pass
 
         return True
 
@@ -289,16 +374,14 @@ class CanaryMiddleware:
             method="POST",
         )
 
-    def _trigger_alert(self, session_id: str, response: str) -> None:
-        """Log the alert and optionally fire a webhook (fire-and-forget)."""
-        logger.warning("RAGuard: Exfiltration detected for session '%s'", session_id)
-
+    def _deliver_alert(self, session_id: str, response: str) -> None:
+        """Validate target, build request, and send webhook synchronously."""
         req = self._build_alert_request(session_id, response)
         if req is None:
             return
 
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with _WEBHOOK_OPENER.open(req, timeout=5) as resp:
                 logger.debug("Webhook delivered: status %s", resp.status)
             self._record_webhook_success()
             self._metrics.record_webhook_success()
@@ -307,22 +390,19 @@ class CanaryMiddleware:
             self._record_webhook_failure()
             self._metrics.record_webhook_failure()
 
-    async def _trigger_alert_async(self, session_id: str, response: str) -> None:
-        """Async webhook delivery using asyncio.to_thread."""
+    def _trigger_alert(self, session_id: str, response: str) -> None:
+        """Log the alert and optionally fire a webhook (fire-and-forget)."""
         logger.warning("RAGuard: Exfiltration detected for session '%s'", session_id)
-
-        req = self._build_alert_request(session_id, response)
-        if req is None:
+        if not self.config.alert_webhook_url:
             return
+        self._deliver_alert(session_id, response)
 
-        try:
-            await asyncio.to_thread(urllib.request.urlopen, req, timeout=5)
-            self._record_webhook_success()
-            self._metrics.record_webhook_success()
-        except (OSError, ValueError) as exc:
-            logger.error("Webhook delivery failed: %s", exc)
-            self._record_webhook_failure()
-            self._metrics.record_webhook_failure()
+    async def _trigger_alert_async(self, session_id: str, response: str) -> None:
+        """Async webhook delivery via to_thread (keeps DNS + HTTP off loop)."""
+        logger.warning("RAGuard: Exfiltration detected for session '%s'", session_id)
+        if not self.config.alert_webhook_url:
+            return
+        await asyncio.to_thread(self._deliver_alert, session_id, response)
 
     async def is_safe_async(self, response: str, session_id: str) -> bool:
         """Async version of is_safe with non-blocking webhook delivery.
