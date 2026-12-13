@@ -41,10 +41,13 @@ class RAGuardLlamaIndexPostprocessor(BaseNodePostprocessor):
         postprocessor = RAGuardLlamaIndexPostprocessor(session_id="user_123")
         safe_nodes = postprocessor.postprocess_nodes(nodes, query_bundle)
 
-        # After generation, manually scan the response:
-        response = query_engine.query("What is the secret?")
-        if not postprocessor.scan_response(str(response)):
-            raise CanaryTokenDetected(session_id=postprocessor.session_id)
+        # After generation, manually scan the response, then clear the session:
+        try:
+            response = query_engine.query("What is the secret?")
+            if not postprocessor.scan_response(str(response)):
+                raise CanaryTokenDetected(session_id=postprocessor.session_id)
+        finally:
+            postprocessor.clear_session()
     """
 
     session_id: str
@@ -91,3 +94,7 @@ class RAGuardLlamaIndexPostprocessor(BaseNodePostprocessor):
             True if the response is safe, False if canary token was detected.
         """
         return self.middleware.is_safe(response_text, self.session_id)
+
+    def clear_session(self) -> None:
+        """Remove this session's canary tokens from the store."""
+        self.middleware.clear_session(self.session_id)
