@@ -92,11 +92,17 @@ class TestStreamingHoldBack:
 
         client = TestClient(_stream_app(mw, make_chunks))
         client.get("/ret", headers=SID)
-        with patch("src.raguard.core.urllib.request.urlopen") as mock_urlopen:
+        with (
+            patch(
+                "src.raguard.core.socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+            ),
+            patch("src.raguard.core._WEBHOOK_OPENER.open") as mock_open,
+        ):
             received = client.get("/gen", headers=SID).text
 
         assert ERROR in received
-        assert mock_urlopen.call_count == 1
+        assert mock_open.call_count == 1
         assert mw.metrics.scans_blocked == 1
 
     def test_stealth_token_split_mid_utf8_char_detected(self):

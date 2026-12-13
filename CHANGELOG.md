@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-13
+
 ### Added
 
 - FastAPI `inject_fields` option (planned to default to `("text", "content", "page_content")` in 2.0).

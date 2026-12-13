@@ -15,7 +15,7 @@ def __getattr__(name: str) -> type:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __all__ = [
     "CanaryMiddleware",
     "RAGuardConfig",
