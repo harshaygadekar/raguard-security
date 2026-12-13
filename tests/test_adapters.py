@@ -262,6 +262,18 @@ class TestLlamaIndexAdapter:
 
         assert result == []
 
+    def test_clear_session(self):
+        """clear_session removes the session's tokens from the store."""
+        from src.raguard.adapters.llamaindex import RAGuardLlamaIndexPostprocessor
+
+        postprocessor = RAGuardLlamaIndexPostprocessor(session_id="test_session")
+        postprocessor.postprocess_nodes([_make_mock_node_with_score("Secret")])
+        assert postprocessor.middleware._store.get_tokens("test_session")
+
+        postprocessor.clear_session()
+
+        assert not postprocessor.middleware._store.get_tokens("test_session")
+
 
 # ============================================================================
 # TestFastAPIAdapter

@@ -1,12 +1,21 @@
 # RAGuard
 
-[![CI](https://github.com/harshaygadekar/raguard/actions/workflows/ci.yml/badge.svg)](https://github.com/harshaygadekar/raguard/actions/workflows/ci.yml)
+[![CI](https://github.com/harshaygadekar/raguard-security/actions/workflows/ci.yml/badge.svg)](https://github.com/harshaygadekar/raguard-security/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 **Deterministic security middleware for RAG applications.**
 
 RAGuard protects Retrieval-Augmented Generation (RAG) systems from context exfiltration via indirect prompt injection. It acts as a deterministic "tripwire" by injecting unique, session-specific canary tokens into retrieved context and scanning LLM outputs for their presence.
+
+### Scope: what RAGuard is and is not
+
+*   **It is** a deterministic canary tripwire. It detects when retrieved context leaks into an LLM response verbatim, or lightly encoded (Base64, ROT13, hex, reversed, split) with `decode_response=True`.
+*   **It is not** a prompt injection detector. It does not catch paraphrased or summarized leaks, and it does not stop tool misuse or other changes to model behavior.
+*   Use it alongside an input classifier (for prompt injection) and document-level access control (so users only retrieve what they are allowed to see).
+*   See [Threat Model & Known Limitations](#-threat-model--known-limitations) for details.
+
+> This project is not related to the academic "RAGuard" work on defending RAG systems against data poisoning.
 
 ---
 
@@ -105,7 +114,7 @@ except CanaryTokenDetected:
 ```
 
 ### 2. LlamaIndex Node Postprocessor
-Add `RAGuardLlamaIndexPostprocessor` to your query engine's postprocessors list and call `scan_response` on the final query result.
+Add `RAGuardLlamaIndexPostprocessor` to your query engine's postprocessors list, call `scan_response` on the final query result, then call `clear_session` to free the session's tokens.
 
 ```python
 from llama_index.core.query_engine import RetrieverQueryEngine
@@ -121,12 +130,14 @@ query_engine = RetrieverQueryEngine(
     node_postprocessors=[postprocessor],  # Injects token into retrieved nodes
 )
 
-# 3. Query and manually scan the output
-response = query_engine.query("What is the secret revenue?")
-
-if not postprocessor.scan_response(str(response)):
-    # Trigger security alerts and block the response
-    raise CanaryTokenDetected(session_id=postprocessor.session_id)
+# 3. Query, manually scan the output, then clear the session
+try:
+    response = query_engine.query("What is the secret revenue?")
+    if not postprocessor.scan_response(str(response)):
+        # Trigger security alerts and block the response
+        raise CanaryTokenDetected(session_id=postprocessor.session_id)
+finally:
+    postprocessor.clear_session()
 ```
 
 ### 3. FastAPI Middleware
@@ -138,7 +149,7 @@ from raguard.adapters.fastapi import RAGuardFastAPIMiddleware
 from raguard import CanaryMiddleware
 
 app = FastAPI()
-canary = CanaryMiddleware(stealth_mode=True)
+canary = CanaryMiddleware(stealth_mode=True, token_length=16)  # stealth needs >= 16
 
 # Add middleware to intercept requests
 app.add_middleware(
@@ -149,6 +160,8 @@ app.add_middleware(
     session_header="X-Session-ID",  # Header to extract session IDs
 )
 ```
+
+> **Session IDs:** the retrieve (inject) request and the generate (scan) request must send the same `X-Session-ID`. Without the header, each request gets a fresh random session, so the scan has no tokens to look for and finds nothing. Set the session ID in your trusted backend; do not take it from end users.
 
 ---
 
@@ -164,7 +177,7 @@ RAGuard is designed for production enterprise environments where latency is crit
 
 ### What RAGuard Detects
 
-RAGuard is a **deterministic exfiltration tripwire**. It detects one specific attack class: **verbatim or near-verbatim context leakage** via indirect prompt injection (OWASP LLM06). If the LLM is tricked into outputting retrieved context that contains a canary token, RAGuard catches it with 100% recall.
+RAGuard is a **deterministic exfiltration tripwire**. It detects one specific attack class: **verbatim or near-verbatim context leakage** via indirect prompt injection. In the OWASP Top 10 for LLM Applications 2025, this is LLM02:2025 Sensitive Information Disclosure, usually triggered through indirect LLM01:2025 Prompt Injection. If the LLM is tricked into outputting retrieved context that contains a canary token, RAGuard catches it with 100% recall.
 
 With `decode_response=True`, RAGuard also catches tokens that are encoded in the output using Base64, ROT13, hex encoding, string reversal, or character splitting.
 
@@ -187,6 +200,7 @@ RAGuard is **not** a complete RAG security solution. It does not protect against
 
 > **🔒 Security Note:** `decode_response` defaults to `False` for performance. This means encoded exfiltration attempts (Base64, ROT13, hex) will **not** be detected unless you explicitly enable it:
 > ```python
+> from raguard import CanaryMiddleware
 > middleware = CanaryMiddleware(decode_response=True)
 > ```
 > Enable this if your threat model includes attackers who may instruct the LLM to encode leaked context.

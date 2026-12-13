@@ -38,10 +38,21 @@ ENV/
 # User-facing docs are explicitly un-ignored below.
 *.md
 
-# Keep user-facing docs tracked
+# Keep user-facing docs and GitHub templates tracked
 !README.md
 !CONTRIBUTING.md
 !SECURITY.md
 !CODE_OF_CONDUCT.md
 !CHANGELOG.md
 !docs/**/*.md
+!.github/**/*.md
+
+# Local agent / review / audit artifacts
+.agents/
+.codex/
+.commandcode/
+.cursor/
+.worktrees/
+review-docs/
+claude-response.txt
+raguard_security_audit_*.html

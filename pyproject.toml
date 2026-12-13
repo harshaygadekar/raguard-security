@@ -43,11 +43,11 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/harshaygadekar/raguard"
-Documentation = "https://github.com/harshaygadekar/raguard#readme"
-Repository = "https://github.com/harshaygadekar/raguard"
-Issues = "https://github.com/harshaygadekar/raguard/issues"
-Changelog = "https://github.com/harshaygadekar/raguard/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/harshaygadekar/raguard-security"
+Documentation = "https://github.com/harshaygadekar/raguard-security#readme"
+Repository = "https://github.com/harshaygadekar/raguard-security"
+Issues = "https://github.com/harshaygadekar/raguard-security/issues"
+Changelog = "https://github.com/harshaygadekar/raguard-security/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 langchain = ["langchain-core>=0.1.0"]
