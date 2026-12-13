@@ -66,7 +66,17 @@ def test_pipeline_with_webhook():
 
     leaked_response = secure_docs[0]
 
-    with patch("src.raguard.core.urllib.request.urlopen") as mock_urlopen:
+    import socket
+
+    with (
+        patch(
+            "src.raguard.core.socket.getaddrinfo",
+            return_value=[
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+            ],
+        ),
+        patch("src.raguard.core._WEBHOOK_OPENER.open") as mock_urlopen,
+    ):
         mock_response = MagicMock()
         mock_response.status = 200
         mock_urlopen.return_value.__enter__.return_value = mock_response

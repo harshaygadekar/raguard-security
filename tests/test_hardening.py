@@ -6,6 +6,7 @@ stealth mode validation, session ID generation.
 """
 
 import json
+import socket
 import time
 import urllib.error
 from unittest.mock import MagicMock, patch
@@ -39,7 +40,7 @@ class TestSSRFProtection:
         token = middleware.generate_token("ssrf_test")
         leaked = f"Leaked: {token}"
 
-        with patch("src.raguard.core.urllib.request.urlopen") as mock:
+        with patch("src.raguard.core._WEBHOOK_OPENER.open") as mock:
             middleware.is_safe(leaked, "ssrf_test")
             assert not mock.called, f"HTTP call made to SSRF URL: {url}"
 
@@ -63,7 +64,15 @@ class TestSSRFProtection:
         token = middleware.generate_token("valid_test")
         leaked = f"Leaked: {token}"
 
-        with patch("src.raguard.core.urllib.request.urlopen") as mock:
+        with (
+            patch(
+                "src.raguard.core.socket.getaddrinfo",
+                return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+                ],
+            ),
+            patch("src.raguard.core._WEBHOOK_OPENER.open") as mock,
+        ):
             mock_resp = MagicMock()
             mock_resp.status = 200
             mock.return_value.__enter__.return_value = mock_resp
@@ -71,12 +80,18 @@ class TestSSRFProtection:
             assert mock.called
 
     def test_dns_hostname_allowed(self):
-        """DNS hostnames (non-IP) are allowed through."""
+        """DNS hostnames resolving to public IPs are allowed through."""
         config = RAGuardConfig(alert_webhook_url="https://my-webhook.example.com/alert")
         middleware = CanaryMiddleware(config=config)
-        assert middleware._is_safe_webhook_target(
-            "https://my-webhook.example.com/alert"
-        )
+        with patch(
+            "src.raguard.core.socket.getaddrinfo",
+            return_value=[
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+            ],
+        ):
+            assert middleware._is_safe_webhook_target(
+                "https://my-webhook.example.com/alert"
+            )
 
 
 # --- Circuit Breaker ---
@@ -94,7 +109,15 @@ class TestCircuitBreaker:
         )
         middleware = CanaryMiddleware(config=config)
 
-        with patch("src.raguard.core.urllib.request.urlopen") as mock:
+        with (
+            patch(
+                "src.raguard.core.socket.getaddrinfo",
+                return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+                ],
+            ),
+            patch("src.raguard.core._WEBHOOK_OPENER.open") as mock,
+        ):
             mock.side_effect = urllib.error.URLError("fail")
 
             # Trigger 3 failures to open circuit
@@ -118,7 +141,15 @@ class TestCircuitBreaker:
         )
         middleware = CanaryMiddleware(config=config)
 
-        with patch("src.raguard.core.urllib.request.urlopen") as mock:
+        with (
+            patch(
+                "src.raguard.core.socket.getaddrinfo",
+                return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+                ],
+            ),
+            patch("src.raguard.core._WEBHOOK_OPENER.open") as mock,
+        ):
             mock.side_effect = urllib.error.URLError("fail")
 
             # Open the circuit
@@ -175,7 +206,15 @@ class TestMetrics:
         mw = CanaryMiddleware(config=config)
         token = mw.generate_token("s1")
 
-        with patch("src.raguard.core.urllib.request.urlopen") as mock:
+        with (
+            patch(
+                "src.raguard.core.socket.getaddrinfo",
+                return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+                ],
+            ),
+            patch("src.raguard.core._WEBHOOK_OPENER.open") as mock,
+        ):
             mock_resp = MagicMock()
             mock_resp.status = 200
             mock.return_value.__enter__.return_value = mock_resp
@@ -190,7 +229,15 @@ class TestMetrics:
         mw = CanaryMiddleware(config=config)
         token = mw.generate_token("s1")
 
-        with patch("src.raguard.core.urllib.request.urlopen") as mock:
+        with (
+            patch(
+                "src.raguard.core.socket.getaddrinfo",
+                return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+                ],
+            ),
+            patch("src.raguard.core._WEBHOOK_OPENER.open") as mock,
+        ):
             mock.side_effect = urllib.error.URLError("fail")
             mw.is_safe(f"Leaked: {token}", "s1")
 
@@ -278,7 +325,15 @@ class TestResponseSnippet:
         mw = CanaryMiddleware(config=config)
         token = mw.generate_token("s1")
 
-        with patch("src.raguard.core.urllib.request.urlopen") as mock:
+        with (
+            patch(
+                "src.raguard.core.socket.getaddrinfo",
+                return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+                ],
+            ),
+            patch("src.raguard.core._WEBHOOK_OPENER.open") as mock,
+        ):
             mock_resp = MagicMock()
             mock_resp.status = 200
             mock.return_value.__enter__.return_value = mock_resp
@@ -297,7 +352,15 @@ class TestResponseSnippet:
         token = mw.generate_token("s1")
         leaked = f"Leaked: {token}"
 
-        with patch("src.raguard.core.urllib.request.urlopen") as mock:
+        with (
+            patch(
+                "src.raguard.core.socket.getaddrinfo",
+                return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+                ],
+            ),
+            patch("src.raguard.core._WEBHOOK_OPENER.open") as mock,
+        ):
             mock_resp = MagicMock()
             mock_resp.status = 200
             mock.return_value.__enter__.return_value = mock_resp
