@@ -163,3 +163,57 @@ class TestStreamingFailOpen:
         resp = self._client(fail_open=False).get("/gen", headers=SID)
         assert resp.status_code == 500
         assert "data: ok" not in resp.text
+
+
+class TestInjectFieldsAndHeader:
+    def _inject_client(self, payload, **kwargs):
+        mw = CanaryMiddleware()
+
+        async def retrieve(request):
+            return JSONResponse(payload)
+
+        app = Starlette(routes=[Route("/ret", retrieve)])
+        app.add_middleware(
+            RAGuardFastAPIMiddleware,
+            middleware=mw,
+            inject_paths=[r"^/ret"],
+            **kwargs,
+        )
+        return TestClient(app)
+
+    def test_inject_fields_limits_injection_and_keeps_header(self):
+        """C1/C2: inject_fields skips id/url/metadata, injects text, keeps header."""
+        payload = {
+            "id": "doc-1",
+            "url": "https://example.com/doc",
+            "metadata": {"source": "kb", "tags": ["a", "b"]},
+            "results": [
+                {"id": "c1", "text": "chunk one"},
+                {"id": "c2", "text": ["part a", "part b"]},
+            ],
+        }
+        resp = self._inject_client(payload, inject_fields=("text",)).get(
+            "/ret", headers=SID
+        )
+        assert resp.status_code == 200
+        token = resp.headers["x-canary-token"]
+        data = resp.json()
+
+        assert data["id"] == "doc-1"
+        assert data["url"] == "https://example.com/doc"
+        assert data["metadata"] == {"source": "kb", "tags": ["a", "b"]}
+        assert data["results"][0]["id"] == "c1"
+        assert token in data["results"][0]["text"]
+        assert data["results"][1]["id"] == "c2"
+        assert all(token in part for part in data["results"][1]["text"])
+
+    def test_inject_fields_none_preserves_legacy_injection(self):
+        """C2: inject_fields=None (v1.x default) injects into all string values."""
+        payload = {"id": "doc-1", "url": "https://example.com", "text": "hello"}
+        resp = self._inject_client(payload, inject_fields=None).get("/ret", headers=SID)
+        token = resp.headers["x-canary-token"]
+        data = resp.json()
+
+        assert token in data["id"]
+        assert token in data["url"]
+        assert token in data["text"]
