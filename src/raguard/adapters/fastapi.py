@@ -6,6 +6,7 @@ responses and scans generation responses for exfiltration.
 
 from __future__ import annotations
 
+import codecs
 import json
 import logging
 import re
@@ -35,6 +36,23 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
 
     CONFIGURABLE: Specify which paths trigger injection vs scanning.
 
+    Args:
+        app: ASGI application.
+        middleware: Optional pre-configured ``CanaryMiddleware`` instance.
+        config: Optional ``RAGuardConfig`` used if ``middleware`` is omitted.
+        inject_paths: Regex patterns for retrieval paths where canary tokens
+            are injected into JSON responses. These routes should be reachable
+            only by trusted internal callers, not end users, because the
+            ``X-Canary-Token`` response header exposes the active token.
+        scan_paths: Regex patterns for generation paths scanned for leaks.
+        session_header: Request header carrying the session identifier.
+        inject_fields: Optional tuple of JSON key names to inject into (at any
+            depth, for string values and lists of strings). When ``None``
+            (current v1.x default), every string value in the JSON response is
+            injected. Recommended to set explicitly, e.g.
+            ``("text", "content", "page_content")``, to avoid modifying IDs,
+            URLs, or metadata; planned to become the default in v2.0.
+
     Usage:
         app = FastAPI()
         app.add_middleware(
@@ -42,6 +60,7 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
             middleware=CanaryMiddleware(),
             inject_paths=[r"^/api/retrieve"],
             scan_paths=[r"^/api/generate"],
+            inject_fields=("text", "content", "page_content"),
         )
     """
 
@@ -53,12 +72,14 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
         inject_paths: list[str] | None = None,
         scan_paths: list[str] | None = None,
         session_header: str = "X-Session-ID",
+        inject_fields: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__(app)
         self.raguard = middleware or CanaryMiddleware(config=config)
         self.inject_paths = inject_paths or []
         self.scan_paths = scan_paths or []
         self.session_header = session_header
+        self.inject_fields = inject_fields
 
     def _matches_any_path(self, request_path: str, patterns: list[str]) -> bool:
         """Check if request path matches any of the given regex patterns."""
@@ -102,7 +123,9 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
 
         Reads the JSON response body, injects a canary token, and adds
         the token value in an X-Canary-Token response header so the
-        calling application can include it in the LLM context.
+        calling application can include it in the LLM context or upstream
+        logs. Because X-Canary-Token exposes the token, inject_paths routes
+        should be reachable only by trusted internal callers, not end users.
         """
         body = b""
         try:
@@ -121,11 +144,20 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
         if isinstance(data, dict):
             self._inject_into_json(data, token)
         elif isinstance(data, list):
-            self._inject_into_list(data, token)
+            self._inject_into_list(
+                data, token, inject_strings=self.inject_fields is None
+            )
 
         modified_body = json.dumps(data).encode("utf-8")
         headers = dict(response.headers)
-        headers["x-canary-token"] = token  # Expose token to caller
+        # HTTP headers are latin-1; omit header for non-latin-1 (stealth) tokens.
+        # ponytail: skip header rather than inventing a custom encoding.
+        try:
+            token.encode("latin-1")
+        except UnicodeEncodeError:
+            pass
+        else:
+            headers["x-canary-token"] = token  # Expose token to caller
         # Remove content-length since body size changed
         headers.pop("content-length", None)
 
@@ -145,19 +177,29 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
 
         Honours ``RAGuardConfig.token_wrapper`` and ``injection_position``
         via ``CanaryMiddleware._format_injection`` so the JSON injection
-        path stays consistent with ``CanaryMiddleware.inject``.
+        path stays consistent with ``CanaryMiddleware.inject``. When
+        ``self.inject_fields`` is set, only string values (and lists of
+        strings) under those keys are injected.
         """
         if depth >= self._MAX_INJECT_DEPTH:
             return
         for key, value in obj.items():
+            target = self.inject_fields is None or key in self.inject_fields
             if isinstance(value, str):
-                obj[key] = self.raguard._format_injection(value, token)
+                if target:
+                    obj[key] = self.raguard._format_injection(value, token)
             elif isinstance(value, dict):
                 self._inject_into_json(value, token, depth + 1)
             elif isinstance(value, list):
-                self._inject_into_list(value, token, depth + 1)
+                self._inject_into_list(value, token, depth + 1, inject_strings=target)
 
-    def _inject_into_list(self, lst: list[Any], token: str, depth: int = 0) -> None:
+    def _inject_into_list(
+        self,
+        lst: list[Any],
+        token: str,
+        depth: int = 0,
+        inject_strings: bool = True,
+    ) -> None:
         """Recursively inject canary token into string values in a list.
 
         Honours ``RAGuardConfig.token_wrapper`` and ``injection_position``
@@ -168,11 +210,14 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
             return
         for i, item in enumerate(lst):
             if isinstance(item, str):
-                lst[i] = self.raguard._format_injection(item, token)
+                if inject_strings:
+                    lst[i] = self.raguard._format_injection(item, token)
             elif isinstance(item, dict):
                 self._inject_into_json(item, token, depth + 1)
             elif isinstance(item, list):
-                self._inject_into_list(item, token, depth + 1)
+                self._inject_into_list(
+                    item, token, depth + 1, inject_strings=inject_strings
+                )
 
     async def _handle_scan_response(
         self, response: Response, session_id: str
@@ -237,16 +282,26 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
     ) -> Response:
         """Scan a streaming response using a sliding window.
 
-        Forwards chunks to the client as they arrive. Maintains a buffer
-        of the last ``max_token_len`` characters to catch tokens that span
-        chunk boundaries. If a token is detected, terminates the stream
-        with an error event.
+        Forwards chunks to the client as they arrive, but holds back the
+        last ``max_token_len - 1`` characters until the next chunk has been
+        scanned, so no part of a token split across chunks reaches the
+        client. If a token is detected, fires the alert webhook and
+        terminates the stream with an error event.
         """
         body_iterator = getattr(response, "body_iterator", None)
         if body_iterator is None:
             return response
 
-        tokens = self.raguard._store.get_tokens(session_id)
+        try:
+            tokens = self.raguard._store.get_tokens(session_id)
+        except Exception:
+            if not self.raguard.config.fail_open:
+                raise
+            logger.warning(
+                "RAGuard: Store error during streaming scan — failing open",
+                exc_info=True,
+            )
+            return response
         if not tokens:
             # No tokens to scan for — pass through
             self.raguard.clear_session(session_id)
@@ -256,19 +311,23 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
         max_bytes = self.raguard.config.max_scan_body_bytes
 
         async def _scanning_generator() -> Any:
-            buffer = ""
-            detected = False
+            held = ""
             total_seen = 0
+            # Incremental decoder keeps multi-byte chars (e.g. stealth-mode
+            # zero-width tokens) intact when split across byte chunks.
+            # ponytail: output is re-encoded as UTF-8 str, so invalid bytes
+            # become U+FFFD — pass raw bytes through if non-UTF-8 SSE matters.
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
             async for raw_chunk in body_iterator:
-                if isinstance(raw_chunk, bytes):
-                    chunk_str = raw_chunk.decode("utf-8", errors="ignore")
-                elif isinstance(raw_chunk, str):
+                if isinstance(raw_chunk, str):
                     chunk_str = raw_chunk
+                    total_seen += len(raw_chunk.encode("utf-8"))
                 else:
-                    chunk_str = bytes(raw_chunk).decode("utf-8", errors="ignore")
+                    raw = bytes(raw_chunk)
+                    chunk_str = decoder.decode(raw)
+                    total_seen += len(raw)
 
-                total_seen += len(raw_chunk)
                 if max_bytes is not None and total_seen > max_bytes:
                     logger.warning(
                         "RAGuard: Streaming response for session '%s' exceeded "
@@ -282,20 +341,16 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
                     self.raguard.clear_session(session_id)
                     return
 
-                # Combine buffer overlap with current chunk for scanning
-                scan_window = buffer + chunk_str
+                # Held-back tail + current chunk catches cross-boundary tokens
+                scan_window = held + chunk_str
 
-                for token in tokens:
-                    if token in scan_window:
-                        detected = True
-                        break
-
-                if detected:
+                if any(token in scan_window for token in tokens):
                     logger.warning(
                         "RAGuard: Blocked streaming response for session '%s' "
                         "— canary token detected mid-stream",
                         session_id,
                     )
+                    await self.raguard._trigger_alert_async(session_id, scan_window)
                     self.raguard._metrics.record_scan_blocked()
                     # Emit error event and terminate stream
                     error_msg = "Security violation: response blocked"
@@ -303,18 +358,18 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
                     self.raguard.clear_session(session_id)
                     return
 
-                # Yield the chunk to the client
-                yield raw_chunk
+                # Forward all but the last (max_token_len - 1) chars; the tail
+                # could be the start of a token completed by the next chunk.
+                cut = max(len(scan_window) - (max_token_len - 1), 0)
+                if cut:
+                    yield scan_window[:cut]
+                held = scan_window[cut:]
 
-                # Keep trailing characters for cross-boundary detection
-                if max_token_len > 1:
-                    buffer = chunk_str[-(max_token_len - 1) :]
-                else:
-                    buffer = ""
-
-            # Stream completed without detection
-            if not detected:
-                self.raguard._metrics.record_scan_safe()
+            # Stream completed without detection: flush the held tail
+            tail = held + decoder.decode(b"", final=True)
+            if tail:
+                yield tail
+            self.raguard._metrics.record_scan_safe()
             self.raguard.clear_session(session_id)
 
         return StreamingResponse(
