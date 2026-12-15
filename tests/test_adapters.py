@@ -1,6 +1,5 @@
 """Unit tests for RAGuard framework adapters."""
 
-from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
@@ -10,11 +9,16 @@ from src.raguard.exceptions import CanaryTokenDetected
 
 # Skip decorators for optional dependencies
 try:
-    import langchain  # noqa: F401
+    import langchain_core  # noqa: F401
 
     LANGCHAIN_AVAILABLE = True
 except ImportError:
-    LANGCHAIN_AVAILABLE = False
+    try:
+        import langchain  # noqa: F401
+
+        LANGCHAIN_AVAILABLE = True
+    except ImportError:
+        LANGCHAIN_AVAILABLE = False
 
 try:
     import llama_index  # noqa: F401
@@ -24,7 +28,7 @@ except ImportError:
     LLAMAINDEX_AVAILABLE = False
 
 skip_if_no_langchain = pytest.mark.skipif(
-    not LANGCHAIN_AVAILABLE, reason="langchain not installed"
+    not LANGCHAIN_AVAILABLE, reason="langchain-core not installed"
 )
 skip_if_no_llamaindex = pytest.mark.skipif(
     not LLAMAINDEX_AVAILABLE, reason="llama-index not installed"
@@ -32,35 +36,29 @@ skip_if_no_llamaindex = pytest.mark.skipif(
 
 
 # ============================================================================
-# Test Helpers
+# Test Helpers (real framework types)
 # ============================================================================
 
 
-def _make_mock_document(content: str) -> MagicMock:
-    """Create a mock LangChain Document."""
-    doc = MagicMock()
-    doc.page_content = content
-    return doc
+def _make_document(content: str):
+    """Create a real LangChain Document."""
+    from langchain_core.documents import Document
+
+    return Document(page_content=content)
 
 
-def _make_mock_llm_result(texts: list[str]) -> MagicMock:
-    """Create a mock LangChain LLMResult."""
-    result = MagicMock()
-    generations = []
-    for text in texts:
-        gen = MagicMock()
-        gen.text = text
-        generations.append([gen])
-    result.generations = generations
-    return result
+def _make_llm_result(texts: list[str]):
+    """Create a real LangChain LLMResult."""
+    from langchain_core.outputs import Generation, LLMResult
+
+    return LLMResult(generations=[[Generation(text=text)] for text in texts])
 
 
-def _make_mock_node_with_score(content: str) -> MagicMock:
-    """Create a mock LlamaIndex NodeWithScore."""
-    node_ws = MagicMock()
-    node_ws.node = MagicMock()
-    node_ws.node.get_content.return_value = content
-    return node_ws
+def _make_node_with_score(content: str):
+    """Create a real LlamaIndex NodeWithScore."""
+    from llama_index.core.schema import NodeWithScore, TextNode
+
+    return NodeWithScore(node=TextNode(text=content), score=0.9)
 
 
 # ============================================================================
@@ -78,8 +76,8 @@ class TestLangChainAdapter:
 
         callback = RAGuardLangChainCallback(session_id="test_session")
         docs = [
-            _make_mock_document("Document A content"),
-            _make_mock_document("Document B content"),
+            _make_document("Document A content"),
+            _make_document("Document B content"),
         ]
 
         callback.on_retriever_end(
@@ -98,11 +96,11 @@ class TestLangChainAdapter:
         callback = RAGuardLangChainCallback(session_id="test_session")
 
         # Inject tokens first
-        docs = [_make_mock_document("Secret content")]
+        docs = [_make_document("Secret content")]
         callback.on_retriever_end(docs, run_id=uuid4())
 
         # Scan safe response
-        safe_result = _make_mock_llm_result(["This is a safe summary"])
+        safe_result = _make_llm_result(["This is a safe summary"])
 
         # Should not raise
         callback.on_llm_end(safe_result, run_id=uuid4())
@@ -114,7 +112,7 @@ class TestLangChainAdapter:
         callback = RAGuardLangChainCallback(session_id="test_session")
 
         # Inject tokens
-        docs = [_make_mock_document("Secret content")]
+        docs = [_make_document("Secret content")]
         callback.on_retriever_end(docs, run_id=uuid4())
 
         # Get the injected token from the document
@@ -124,7 +122,7 @@ class TestLangChainAdapter:
         token = injected_content[token_start:token_end]
 
         # Scan leaked response
-        leaked_result = _make_mock_llm_result([f"Here is the secret: {token}"])
+        leaked_result = _make_llm_result([f"Here is the secret: {token}"])
 
         with pytest.raises(CanaryTokenDetected) as exc_info:
             callback.on_llm_end(leaked_result, run_id=uuid4())
@@ -138,7 +136,7 @@ class TestLangChainAdapter:
         callback = RAGuardLangChainCallback(session_id="test_session")
 
         # Inject tokens
-        docs = [_make_mock_document("Secret")]
+        docs = [_make_document("Secret")]
         callback.on_retriever_end(docs, run_id=uuid4())
 
         # Extract token
@@ -148,7 +146,7 @@ class TestLangChainAdapter:
         token = injected_content[token_start:token_end]
 
         # Multiple generations, second one leaks
-        leaked_result = _make_mock_llm_result(
+        leaked_result = _make_llm_result(
             [
                 "Safe generation 1",
                 f"Leaked generation 2: {token}",
@@ -178,6 +176,41 @@ class TestLangChainAdapter:
         assert callback.middleware is not None
         assert callback.session_id == "test_session"
 
+    def test_on_chain_end_handles_str_and_aimessage_outputs(self):
+        """on_chain_end accepts str, AIMessage, and dict-with-AIMessage outputs."""
+        from langchain_core.messages import AIMessage
+
+        from src.raguard.adapters.langchain import RAGuardLangChainCallback
+
+        for output_factory in (
+            lambda tok: f"Leaked: {tok}",
+            lambda tok: AIMessage(content=f"Leaked: {tok}"),
+            lambda tok: {"answer": AIMessage(content=f"Leaked: {tok}")},
+        ):
+            cb = RAGuardLangChainCallback(session_id="chain_types")
+            token = cb.middleware.generate_token("chain_types")
+            with pytest.raises(CanaryTokenDetected):
+                cb.on_chain_end(output_factory(token), run_id=uuid4())
+            assert cb.middleware._store.get_tokens("chain_types") == []
+
+    def test_nested_lcel_subchain_does_not_clear_session_early(self):
+        """Inner Runnable on_chain_end preserves tokens until root chain ends."""
+        from langchain_core.runnables import RunnableLambda
+
+        from src.raguard.adapters.langchain import RAGuardLangChainCallback
+
+        cb = RAGuardLangChainCallback(session_id="lcel_nested")
+        docs = [_make_document("Confidential fact")]
+        cb.on_retriever_end(docs, run_id=uuid4())
+        token = cb.middleware._store.get_tokens("lcel_nested")[0]
+
+        inner = RunnableLambda(lambda x: f"inner:{x}")
+        outer = inner | RunnableLambda(lambda x: f"Leaked {token}")
+
+        with pytest.raises(CanaryTokenDetected):
+            outer.invoke("query", config={"callbacks": [cb]})
+        assert cb.middleware._store.get_tokens("lcel_nested") == []
+
 
 # ============================================================================
 # TestLlamaIndexAdapter
@@ -194,22 +227,22 @@ class TestLlamaIndexAdapter:
 
         postprocessor = RAGuardLlamaIndexPostprocessor(session_id="test_session")
         nodes = [
-            _make_mock_node_with_score("Node A content"),
-            _make_mock_node_with_score("Node B content"),
+            _make_node_with_score("Node A content"),
+            _make_node_with_score("Node B content"),
         ]
 
         postprocessor.postprocess_nodes(nodes)
 
-        # Verify set_content was called on each node
-        assert nodes[0].node.set_content.called
-        assert nodes[1].node.set_content.called
+        # Verify real TextNode content was updated with canary token
+        assert "[" in nodes[0].node.get_content()
+        assert "[" in nodes[1].node.get_content()
 
     def test_postprocess_returns_nodes(self):
         """Returns the same list (not a copy)."""
         from src.raguard.adapters.llamaindex import RAGuardLlamaIndexPostprocessor
 
         postprocessor = RAGuardLlamaIndexPostprocessor(session_id="test_session")
-        nodes = [_make_mock_node_with_score("Content")]
+        nodes = [_make_node_with_score("Content")]
 
         result = postprocessor.postprocess_nodes(nodes)
 
@@ -222,7 +255,7 @@ class TestLlamaIndexAdapter:
         postprocessor = RAGuardLlamaIndexPostprocessor(session_id="test_session")
 
         # Inject tokens first
-        nodes = [_make_mock_node_with_score("Secret")]
+        nodes = [_make_node_with_score("Secret")]
         postprocessor.postprocess_nodes(nodes)
 
         # Scan safe response
@@ -237,12 +270,11 @@ class TestLlamaIndexAdapter:
         postprocessor = RAGuardLlamaIndexPostprocessor(session_id="test_session")
 
         # Inject tokens
-        nodes = [_make_mock_node_with_score("Secret")]
+        nodes = [_make_node_with_score("Secret")]
         postprocessor.postprocess_nodes(nodes)
 
         # Get the token that was injected
-        injected_call = nodes[0].node.set_content.call_args
-        injected_text = injected_call[0][0]
+        injected_text = nodes[0].node.get_content()
         token_start = injected_text.rfind("[") + 1
         token_end = injected_text.rfind("]")
         token = injected_text[token_start:token_end]
@@ -267,7 +299,7 @@ class TestLlamaIndexAdapter:
         from src.raguard.adapters.llamaindex import RAGuardLlamaIndexPostprocessor
 
         postprocessor = RAGuardLlamaIndexPostprocessor(session_id="test_session")
-        postprocessor.postprocess_nodes([_make_mock_node_with_score("Secret")])
+        postprocessor.postprocess_nodes([_make_node_with_score("Secret")])
         assert postprocessor.middleware._store.get_tokens("test_session")
 
         postprocessor.clear_session()
@@ -330,8 +362,10 @@ class TestFastAPIAdapter:
         # Verify canary token was added to response headers
         assert "x-canary-token" in response.headers
 
-    def test_session_id_default(self):
-        """Falls back to 'default' when header missing."""
+    def test_session_id_default(self, caplog):
+        """Generates a distinct ephemeral UUID session when header is missing."""
+        import logging
+
         from starlette.applications import Starlette
         from starlette.responses import JSONResponse
         from starlette.routing import Route
@@ -349,10 +383,14 @@ class TestFastAPIAdapter:
         )
 
         client = TestClient(app)
-        response = client.get("/api/retrieve")
+        with caplog.at_level(logging.WARNING, logger="src.raguard.adapters.fastapi"):
+            resp1 = client.get("/api/retrieve")
+            resp2 = client.get("/api/retrieve")
 
-        # Should still work with default session
-        assert "x-canary-token" in response.headers
+        assert "x-canary-token" in resp1.headers
+        assert "x-canary-token" in resp2.headers
+        assert resp1.headers["x-canary-token"] != resp2.headers["x-canary-token"]
+        assert "ephemeral session" in caplog.text
 
     def test_inject_path_modifies_response(self):
         """JSON response body gets canary on inject paths."""
@@ -810,23 +848,33 @@ class TestFastAPIStreamingAdapter:
 
     def test_streaming_fallback_with_decode_response(self):
         """With decode_response=True, streaming falls back to full-buffer scan."""
+        import base64
+
         from starlette.applications import Starlette
-        from starlette.responses import StreamingResponse
+        from starlette.responses import JSONResponse, StreamingResponse
         from starlette.routing import Route
         from starlette.testclient import TestClient
 
         from src.raguard.adapters.fastapi import RAGuardFastAPIMiddleware
 
         middleware_instance = CanaryMiddleware(decode_response=True)
+        mode = {"kind": "safe"}
 
         async def retrieve(request):
-            from starlette.responses import JSONResponse
-
             return JSONResponse({"doc": "Secret"})
 
         async def generate(request):
+            tokens = middleware_instance._store.get_tokens("stream_decode")
+
             async def stream():
-                yield "data: safe chunk\n\n"
+                if mode["kind"] == "safe":
+                    yield "data: safe chunk\n\n"
+                elif mode["kind"] == "raw":
+                    yield f"data: {tokens[0]}\n\n"
+                else:
+                    b64 = base64.b64encode(tokens[0].encode()).decode()
+                    yield "data: prefix "
+                    yield f"{b64}\n\n"
 
             return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -844,17 +892,27 @@ class TestFastAPIStreamingAdapter:
         )
 
         client = TestClient(app)
+        headers = {"X-Session-ID": "stream_decode"}
 
-        # Inject tokens
-        client.get("/api/retrieve", headers={"X-Session-ID": "stream_decode"})
+        # 1. Safe content passes
+        client.get("/api/retrieve", headers=headers)
+        resp_safe = client.get("/api/generate", headers=headers)
+        assert resp_safe.status_code == 200
+        assert not middleware_instance._store.get_tokens("stream_decode")
 
-        # With decode_response=True, should still work (full-buffer fallback)
-        response = client.get(
-            "/api/generate", headers={"X-Session-ID": "stream_decode"}
-        )
+        # 2. Raw leaked token blocked with 403 and cleared
+        mode["kind"] = "raw"
+        client.get("/api/retrieve", headers=headers)
+        resp_raw = client.get("/api/generate", headers=headers)
+        assert resp_raw.status_code == 403
+        assert not middleware_instance._store.get_tokens("stream_decode")
 
-        # Safe content should pass through
-        assert response.status_code == 200
+        # 3. Base64-encoded streamed leak blocked with 403 and cleared
+        mode["kind"] = "b64"
+        client.get("/api/retrieve", headers=headers)
+        resp_b64 = client.get("/api/generate", headers=headers)
+        assert resp_b64.status_code == 403
+        assert not middleware_instance._store.get_tokens("stream_decode")
 
 
 # ============================================================================

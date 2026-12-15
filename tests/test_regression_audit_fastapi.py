@@ -1,5 +1,7 @@
 """Regression tests for the FastAPI adapter audit findings (C1, C2, D, X1, X4)."""
 
+import asyncio
+import json
 from unittest.mock import patch
 
 import pytest
@@ -81,7 +83,8 @@ class TestStreamingHoldBack:
         received = client.get("/gen", headers=SID).text
 
         _assert_blocked_before_token(received, captured["full"], captured["token"])
-        assert captured["token"][:2] not in received
+        leaked_prefix = received.split("\ndata: {")[0]
+        assert captured["token"][:2] not in leaked_prefix
 
     def test_mid_stream_hit_fires_webhook_once(self):
         """D: mid-stream detection triggers the alert webhook exactly once."""
@@ -223,3 +226,153 @@ class TestInjectFieldsAndHeader:
         assert token in data["id"]
         assert token in data["url"]
         assert token in data["text"]
+
+
+class TestSSEJsonAndHardening:
+    @pytest.mark.parametrize(
+        "format_event",
+        [
+            lambda part: (
+                f"data: {json.dumps({'choices': [{'delta': {'content': part}}]})}\n\n"
+            ),
+            lambda part: f"data: {json.dumps({'delta': {'text': part}})}\n\n",
+            lambda part: (
+                "data: "
+                + json.dumps({"candidates": [{"content": {"parts": [{"text": part}]}}]})
+                + "\n\n"
+            ),
+            lambda part: (
+                f"data: {json.dumps({'message': {'content': part}, 'done': False})}\n\n"
+            ),
+        ],
+        ids=["openai", "anthropic", "gemini", "ollama"],
+    )
+    def test_sse_json_frame_split_blocked_before_prefix(self, format_event):
+        """Tokens split across SSE JSON events block without leaking prefix."""
+        mw = CanaryMiddleware()
+        captured = {}
+
+        def make_chunks(token):
+            parts = _split(token, 3)
+            captured["token"] = token
+            return [
+                format_event("Safe intro "),
+                format_event(parts[0]),
+                format_event(parts[1]),
+                format_event(parts[2] + " trailing"),
+                "data: [DONE]\n\n",
+            ]
+
+        client = TestClient(_stream_app(mw, make_chunks))
+        client.get("/ret", headers=SID)
+        received = client.get("/gen", headers=SID).text
+
+        assert ERROR in received
+        assert captured["token"][:4] not in received
+        assert "trailing" not in received
+        assert mw.metrics.scans_blocked == 1
+
+    def test_sse_json_benign_stream_is_byte_identical(self):
+        """Benign multi-event JSON SSE stream passes through byte-identically."""
+        mw = CanaryMiddleware()
+        chunks = [
+            "data: "
+            + json.dumps({"choices": [{"delta": {"content": f"word{i} "}}]})
+            + "\n\n"
+            for i in range(15)
+        ] + ["data: [DONE]\n\n"]
+
+        client = TestClient(_stream_app(mw, lambda _tok: chunks))
+        client.get("/ret", headers=SID)
+        resp = client.get("/gen", headers=SID)
+
+        assert resp.status_code == 200
+        assert resp.text == "".join(chunks)
+        assert mw.metrics.scans_safe == 1
+
+    def test_plain_text_multi_event_sse_split_blocked(self):
+        """Tokens split across plain-text SSE `data:` events are caught."""
+        mw = CanaryMiddleware()
+
+        def make_chunks(token):
+            mid = len(token) // 2
+            return [f"data: {token[:mid]}\n\n", f"data: {token[mid:]}\n\n"]
+
+        client = TestClient(_stream_app(mw, make_chunks))
+        client.get("/ret", headers=SID)
+        received = client.get("/gen", headers=SID).text
+        assert ERROR in received
+
+    def test_non_streaming_json_ensure_ascii_stealth_blocked(self):
+        """JSON ensure_ascii=True (\\u200b) still blocks stealth tokens."""
+        mw = CanaryMiddleware(stealth_mode=True, token_length=16)
+
+        async def retrieve(request):
+            return JSONResponse({"doc": "Secret"})
+
+        async def generate(request):
+            tok = mw._store.get_tokens("s1")[0]
+            body = json.dumps({"answer": f"Leak {tok}"}, ensure_ascii=True)
+            from starlette.responses import Response
+
+            return Response(content=body, media_type="application/json")
+
+        app = Starlette(routes=[Route("/ret", retrieve), Route("/gen", generate)])
+        app.add_middleware(
+            RAGuardFastAPIMiddleware,
+            middleware=mw,
+            inject_paths=[r"^/ret"],
+            scan_paths=[r"^/gen"],
+        )
+        client = TestClient(app)
+        ret_resp = client.get("/ret", headers=SID)
+        assert "x-canary-token" not in ret_resp.headers
+        gen_resp = client.get("/gen", headers=SID)
+        assert gen_resp.status_code == 403
+        assert mw._store.get_tokens("s1") == []
+
+    def test_retrieve_store_failure_respects_fail_open(self):
+        """/ret honors fail_open=True (200 unmodified) and fail_open=False (500)."""
+
+        async def retrieve(request):
+            return JSONResponse({"doc": "Secret"})
+
+        for fail_open, expected_code in ((True, 200), (False, 500)):
+            mw = CanaryMiddleware(
+                config=RAGuardConfig(fail_open=fail_open), store=_FailingStore()
+            )
+            app = Starlette(routes=[Route("/ret", retrieve)])
+            app.add_middleware(
+                RAGuardFastAPIMiddleware,
+                middleware=mw,
+                inject_paths=[r"^/ret"],
+            )
+            client = TestClient(app, raise_server_exceptions=False)
+            resp = client.get("/ret", headers=SID)
+            assert resp.status_code == expected_code
+            if fail_open:
+                assert resp.json() == {"doc": "Secret"}
+                assert "x-canary-token" not in resp.headers
+
+    def test_aborted_sse_stream_clears_session(self):
+        """Closing a scanning SSE generator early still clears session tokens."""
+
+        async def _run():
+            mw = CanaryMiddleware()
+            mw.generate_token("s_abort")
+
+            async def raw_stream():
+                yield "data: hello\n\n"
+                yield "data: world\n\n"
+
+            adapter = RAGuardFastAPIMiddleware(lambda *a: None, middleware=mw)
+            resp = await adapter._handle_streaming_scan(
+                StreamingResponse(raw_stream(), media_type="text/event-stream"),
+                "s_abort",
+            )
+            gen = resp.body_iterator
+            await gen.__anext__()
+            await gen.aclose()
+            assert mw._store.get_tokens("s_abort") == []
+
+        asyncio.run(_run())

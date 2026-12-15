@@ -10,11 +10,12 @@ import codecs
 import json
 import logging
 import re
+from collections import deque
 from typing import Any, cast
 from uuid import uuid4
 
 from ..config import RAGuardConfig
-from ..core import CanaryMiddleware
+from ..core import CanaryMiddleware, _contains_any_token
 from ..exceptions import RAGuardImportError
 
 try:
@@ -25,6 +26,51 @@ except ImportError as e:
     raise RAGuardImportError("fastapi", "fastapi", "fastapi") from e
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_SSE_TEXT_FIELDS: tuple[str, ...] = (
+    "content",
+    "text",
+    "delta",
+    "token",
+    "response",
+    "output",
+)
+_MAX_SSE_LINE_HOLD_CHARS = 65_536
+
+
+def _extract_json_text_fields(obj: Any, text_fields: tuple[str, ...]) -> list[str]:
+    """Collect string leaf values under known SSE payload text keys."""
+    parts: list[str] = []
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            # Push in reverse so first key's text stays first when popped
+            for key, val in reversed(list(cur.items())):
+                if isinstance(val, str):
+                    if key in text_fields:
+                        parts.append(val)
+                elif isinstance(val, (dict, list)):
+                    stack.append(val)
+        elif isinstance(cur, list):
+            for item in reversed(cur):
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return parts
+
+
+def _extract_sse_event_text(payload: str, text_fields: tuple[str, ...]) -> str:
+    """Extract text content from an SSE ``data:`` payload (JSON or plain text)."""
+    stripped = payload.strip()
+    if not stripped or stripped == "[DONE]":
+        return ""
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            return payload
+        return "".join(_extract_json_text_fields(parsed, text_fields))
+    return payload
 
 
 class BodyTooLargeError(Exception):
@@ -73,6 +119,7 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
         scan_paths: list[str] | None = None,
         session_header: str = "X-Session-ID",
         inject_fields: tuple[str, ...] | None = None,
+        sse_text_fields: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__(app)
         self.raguard = middleware or CanaryMiddleware(config=config)
@@ -80,6 +127,9 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
         self.scan_paths = scan_paths or []
         self.session_header = session_header
         self.inject_fields = inject_fields
+        self.sse_text_fields = (
+            sse_text_fields if sse_text_fields is not None else _DEFAULT_SSE_TEXT_FIELDS
+        )
 
     def _matches_any_path(self, request_path: str, patterns: list[str]) -> bool:
         """Check if request path matches any of the given regex patterns."""
@@ -135,17 +185,29 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
             # Non-JSON response — can't inject, pass through
             return self._rebuild_response(response, body)
 
-        # Generate token for this session
-        token = self.raguard.generate_token(session_id)
-
-        # Append token to string values in the response
-        # Works with: {"documents": ["text1", "text2"]}
-        # or: {"chunks": [{"text": "..."}], "results": [...]}
+        slots: list[tuple[Any, Any]] = []
         if isinstance(data, dict):
-            self._inject_into_json(data, token)
+            self._collect_json_slots(data, slots)
         elif isinstance(data, list):
-            self._inject_into_list(
-                data, token, inject_strings=self.inject_fields is None
+            self._collect_list_slots(
+                data, slots, inject_strings=self.inject_fields is None
+            )
+
+        try:
+            token = self.raguard.generate_token(session_id)
+        except Exception:
+            if not self.raguard.config.fail_open:
+                raise
+            logger.warning(
+                "RAGuard: Store error during FastAPI inject — "
+                "returning unmodified response",
+                exc_info=True,
+            )
+            return self._rebuild_response(response, body)
+
+        for container, key_or_idx in slots:
+            container[key_or_idx] = self.raguard._format_injection(
+                container[key_or_idx], token
             )
 
         modified_body = json.dumps(data).encode("utf-8")
@@ -157,7 +219,7 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
         except UnicodeEncodeError:
             pass
         else:
-            headers["x-canary-token"] = token  # Expose token to caller
+            headers["x-canary-token"] = token
         # Remove content-length since body size changed
         headers.pop("content-length", None)
 
@@ -170,6 +232,44 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
 
     _MAX_INJECT_DEPTH = 20
 
+    def _collect_json_slots(
+        self,
+        obj: dict[str, Any],
+        slots: list[tuple[Any, Any]],
+        depth: int = 0,
+    ) -> None:
+        if depth >= self._MAX_INJECT_DEPTH:
+            return
+        for key, value in obj.items():
+            target = self.inject_fields is None or key in self.inject_fields
+            if isinstance(value, str):
+                if target:
+                    slots.append((obj, key))
+            elif isinstance(value, dict):
+                self._collect_json_slots(value, slots, depth + 1)
+            elif isinstance(value, list):
+                self._collect_list_slots(value, slots, depth + 1, inject_strings=target)
+
+    def _collect_list_slots(
+        self,
+        lst: list[Any],
+        slots: list[tuple[Any, Any]],
+        depth: int = 0,
+        inject_strings: bool = True,
+    ) -> None:
+        if depth >= self._MAX_INJECT_DEPTH:
+            return
+        for i, item in enumerate(lst):
+            if isinstance(item, str):
+                if inject_strings:
+                    slots.append((lst, i))
+            elif isinstance(item, dict):
+                self._collect_json_slots(item, slots, depth + 1)
+            elif isinstance(item, list):
+                self._collect_list_slots(
+                    item, slots, depth + 1, inject_strings=inject_strings
+                )
+
     def _inject_into_json(
         self, obj: dict[str, Any], token: str, depth: int = 0
     ) -> None:
@@ -181,17 +281,12 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
         ``self.inject_fields`` is set, only string values (and lists of
         strings) under those keys are injected.
         """
-        if depth >= self._MAX_INJECT_DEPTH:
-            return
-        for key, value in obj.items():
-            target = self.inject_fields is None or key in self.inject_fields
-            if isinstance(value, str):
-                if target:
-                    obj[key] = self.raguard._format_injection(value, token)
-            elif isinstance(value, dict):
-                self._inject_into_json(value, token, depth + 1)
-            elif isinstance(value, list):
-                self._inject_into_list(value, token, depth + 1, inject_strings=target)
+        slots: list[tuple[Any, Any]] = []
+        self._collect_json_slots(obj, slots, depth)
+        for container, key_or_idx in slots:
+            container[key_or_idx] = self.raguard._format_injection(
+                container[key_or_idx], token
+            )
 
     def _inject_into_list(
         self,
@@ -206,18 +301,12 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
         via ``CanaryMiddleware._format_injection`` so the JSON injection
         path stays consistent with ``CanaryMiddleware.inject``.
         """
-        if depth >= self._MAX_INJECT_DEPTH:
-            return
-        for i, item in enumerate(lst):
-            if isinstance(item, str):
-                if inject_strings:
-                    lst[i] = self.raguard._format_injection(item, token)
-            elif isinstance(item, dict):
-                self._inject_into_json(item, token, depth + 1)
-            elif isinstance(item, list):
-                self._inject_into_list(
-                    item, token, depth + 1, inject_strings=inject_strings
-                )
+        slots: list[tuple[Any, Any]] = []
+        self._collect_list_slots(lst, slots, depth, inject_strings=inject_strings)
+        for container, key_or_idx in slots:
+            container[key_or_idx] = self.raguard._format_injection(
+                container[key_or_idx], token
+            )
 
     async def _handle_scan_response(
         self, response: Response, session_id: str
@@ -257,6 +346,7 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
         try:
             text = body.decode("utf-8")
         except UnicodeDecodeError:
+            self.raguard.clear_session(session_id)
             return self._rebuild_response(response, body)
 
         is_safe = await self.raguard.is_safe_async(text, session_id)
@@ -311,66 +401,154 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
         max_bytes = self.raguard.config.max_scan_body_bytes
 
         async def _scanning_generator() -> Any:
-            held = ""
+            raw_tail = ""
+            ext_tail = ""
+            sse_line_buf = ""
             total_seen = 0
+            total_raw = 0
+            total_ext = 0
+            pending: deque[tuple[str, int, int]] = deque()
+            hold = max_token_len - 1
             # Incremental decoder keeps multi-byte chars (e.g. stealth-mode
             # zero-width tokens) intact when split across byte chunks.
             # ponytail: output is re-encoded as UTF-8 str, so invalid bytes
             # become U+FFFD — pass raw bytes through if non-UTF-8 SSE matters.
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
-            async for raw_chunk in body_iterator:
-                if isinstance(raw_chunk, str):
-                    chunk_str = raw_chunk
-                    total_seen += len(raw_chunk.encode("utf-8"))
-                else:
-                    raw = bytes(raw_chunk)
-                    chunk_str = decoder.decode(raw)
-                    total_seen += len(raw)
+            try:
+                async for raw_chunk in body_iterator:
+                    if isinstance(raw_chunk, str):
+                        chunk_str = raw_chunk
+                        total_seen += len(raw_chunk.encode("utf-8"))
+                    else:
+                        raw = bytes(raw_chunk)
+                        chunk_str = decoder.decode(raw)
+                        total_seen += len(raw)
 
-                if max_bytes is not None and total_seen > max_bytes:
-                    logger.warning(
-                        "RAGuard: Streaming response for session '%s' exceeded "
-                        "max_scan_body_bytes (%s bytes); terminated without scanning",
-                        session_id,
-                        max_bytes,
-                    )
-                    self.raguard._metrics.record_scan_blocked()
-                    error_msg = "Response body exceeds max_scan_body_bytes"
-                    yield f'\ndata: {{"error": "{error_msg}"}}\n\n'
-                    self.raguard.clear_session(session_id)
-                    return
+                    if max_bytes is not None and total_seen > max_bytes:
+                        logger.warning(
+                            "RAGuard: Streaming response for session '%s' exceeded "
+                            "max_scan_body_bytes (%s bytes); "
+                            "terminated without scanning",
+                            session_id,
+                            max_bytes,
+                        )
+                        self.raguard._metrics.record_scan_blocked()
+                        error_msg = "Response body exceeds max_scan_body_bytes"
+                        yield f'\ndata: {{"error": "{error_msg}"}}\n\n'
+                        return
 
-                # Held-back tail + current chunk catches cross-boundary tokens
-                scan_window = held + chunk_str
+                    if not chunk_str:
+                        continue
 
-                if any(token in scan_window for token in tokens):
-                    logger.warning(
-                        "RAGuard: Blocked streaming response for session '%s' "
-                        "— canary token detected mid-stream",
-                        session_id,
-                    )
-                    await self.raguard._trigger_alert_async(session_id, scan_window)
-                    self.raguard._metrics.record_scan_blocked()
-                    # Emit error event and terminate stream
-                    error_msg = "Security violation: response blocked"
-                    yield f'\ndata: {{"error": "{error_msg}"}}\n\n'
-                    self.raguard.clear_session(session_id)
-                    return
+                    # 1. Scan raw wire window (catches plain-text and byte-split tokens)
+                    raw_window = raw_tail + chunk_str
+                    if _contains_any_token(raw_window, tokens):
+                        logger.warning(
+                            "RAGuard: Blocked streaming response for session '%s' "
+                            "— canary token detected mid-stream",
+                            session_id,
+                        )
+                        await self.raguard._trigger_alert_async(session_id, raw_window)
+                        self.raguard._metrics.record_scan_blocked()
+                        error_msg = "Security violation: response blocked"
+                        yield f'\ndata: {{"error": "{error_msg}"}}\n\n'
+                        return
 
-                # Forward all but the last (max_token_len - 1) chars; the tail
-                # could be the start of a token completed by the next chunk.
-                cut = max(len(scan_window) - (max_token_len - 1), 0)
-                if cut:
-                    yield scan_window[:cut]
-                held = scan_window[cut:]
+                    # 2. Extract SSE `data:` payloads so tokens split across JSON
+                    #    event frames are scanned contiguously too.
+                    sse_line_buf += chunk_str
+                    ext_parts: list[str] = []
+                    if "\n" in sse_line_buf:
+                        lines = sse_line_buf.splitlines(keepends=True)
+                        if not lines[-1].endswith("\n"):
+                            sse_line_buf = lines.pop()
+                        else:
+                            sse_line_buf = ""
+                        for line in lines:
+                            stripped = line.rstrip("\r\n")
+                            if stripped.startswith("data:"):
+                                payload = stripped[5:].lstrip(" ")
+                                ext_parts.append(
+                                    _extract_sse_event_text(
+                                        payload, self.sse_text_fields
+                                    )
+                                )
 
-            # Stream completed without detection: flush the held tail
-            tail = held + decoder.decode(b"", final=True)
-            if tail:
-                yield tail
-            self.raguard._metrics.record_scan_safe()
-            self.raguard.clear_session(session_id)
+                    new_ext = "".join(ext_parts)
+                    if new_ext:
+                        ext_window = ext_tail + new_ext
+                        if _contains_any_token(ext_window, tokens):
+                            logger.warning(
+                                "RAGuard: Blocked streaming response for session '%s' "
+                                "— canary token detected across SSE events",
+                                session_id,
+                            )
+                            await self.raguard._trigger_alert_async(
+                                session_id, ext_window
+                            )
+                            self.raguard._metrics.record_scan_blocked()
+                            error_msg = "Security violation: response blocked"
+                            yield f'\ndata: {{"error": "{error_msg}"}}\n\n'
+                            return
+                        total_ext += len(new_ext)
+                        ext_tail = ext_window[-hold:] if hold else ""
+
+                    total_raw += len(chunk_str)
+                    raw_tail = raw_window[-hold:] if hold else ""
+                    pending.append((chunk_str, total_raw, total_ext))
+
+                    # Emit chunks that are safely behind both raw and extracted tails
+                    # and not part of an incomplete `data:` line.
+                    safe_raw = total_raw - hold
+                    if (
+                        sse_line_buf.lstrip().startswith("data:")
+                        and len(sse_line_buf) <= _MAX_SSE_LINE_HOLD_CHARS
+                    ):
+                        safe_raw = min(safe_raw, total_raw - len(sse_line_buf))
+                    safe_ext = total_ext - hold
+
+                    while (
+                        pending
+                        and pending[0][1] <= safe_raw
+                        and pending[0][2] <= safe_ext
+                    ):
+                        piece, _, _ = pending.popleft()
+                        yield piece
+
+                # Stream completed: parse any final line without trailing newline
+                if sse_line_buf:
+                    stripped = sse_line_buf.rstrip("\r\n")
+                    if stripped.startswith("data:"):
+                        payload = stripped[5:].lstrip(" ")
+                        final_ext = _extract_sse_event_text(
+                            payload, self.sse_text_fields
+                        )
+                        if final_ext:
+                            ext_window = ext_tail + final_ext
+                            if _contains_any_token(ext_window, tokens):
+                                logger.warning(
+                                    "RAGuard: Blocked streaming response for "
+                                    "session '%s' — canary token detected at EOF",
+                                    session_id,
+                                )
+                                await self.raguard._trigger_alert_async(
+                                    session_id, ext_window
+                                )
+                                self.raguard._metrics.record_scan_blocked()
+                                error_msg = "Security violation: response blocked"
+                                yield f'\ndata: {{"error": "{error_msg}"}}\n\n'
+                                return
+
+                while pending:
+                    piece, _, _ = pending.popleft()
+                    yield piece
+                final_tail = decoder.decode(b"", final=True)
+                if final_tail:
+                    yield final_tail
+                self.raguard._metrics.record_scan_safe()
+            finally:
+                self.raguard.clear_session(session_id)
 
         return StreamingResponse(
             _scanning_generator(),
