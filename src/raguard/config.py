@@ -92,6 +92,15 @@ class RAGuardConfig(BaseSettings):
         ),
     )
 
+    unique_token_per_chunk: bool = Field(
+        default=False,
+        description=(
+            "If True, inject() generates a distinct canary token for each chunk "
+            "in a list (and each injected field in FastAPI) instead of reusing "
+            "one token across all chunks."
+        ),
+    )
+
     injection_position: str = Field(
         default="append",
         description=(

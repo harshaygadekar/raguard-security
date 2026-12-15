@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 
+from src.raguard.config import RAGuardConfig
 from src.raguard.core import CanaryMiddleware
 from src.raguard.exceptions import CanaryTokenDetected
 
@@ -211,6 +212,21 @@ class TestLangChainAdapter:
             outer.invoke("query", config={"callbacks": [cb]})
         assert cb.middleware._store.get_tokens("lcel_nested") == []
 
+    def test_unique_token_per_chunk_langchain(self):
+        """unique_token_per_chunk assigns a distinct token to each Document."""
+        from src.raguard.adapters.langchain import RAGuardLangChainCallback
+
+        mw = CanaryMiddleware(config=RAGuardConfig(unique_token_per_chunk=True))
+        cb = RAGuardLangChainCallback(session_id="lc_unique", middleware=mw)
+        docs = [_make_document("Doc 1"), _make_document("Doc 2")]
+        cb.on_retriever_end(docs, run_id=uuid4())
+
+        tokens = mw._store.get_tokens("lc_unique")
+        assert len(tokens) == 2
+        assert tokens[0] != tokens[1]
+        assert tokens[0] in docs[0].page_content
+        assert tokens[1] in docs[1].page_content
+
 
 # ============================================================================
 # TestLlamaIndexAdapter
@@ -305,6 +321,26 @@ class TestLlamaIndexAdapter:
         postprocessor.clear_session()
 
         assert not postprocessor.middleware._store.get_tokens("test_session")
+
+    def test_unique_token_per_chunk_llamaindex(self):
+        """unique_token_per_chunk assigns a distinct token to each TextNode."""
+        from src.raguard.adapters.llamaindex import RAGuardLlamaIndexPostprocessor
+
+        mw = CanaryMiddleware(config=RAGuardConfig(unique_token_per_chunk=True))
+        postprocessor = RAGuardLlamaIndexPostprocessor(
+            session_id="llama_unique", middleware=mw
+        )
+        nodes = [
+            _make_node_with_score("Node 1"),
+            _make_node_with_score("Node 2"),
+        ]
+        postprocessor.postprocess_nodes(nodes)
+
+        tokens = mw._store.get_tokens("llama_unique")
+        assert len(tokens) == 2
+        assert tokens[0] != tokens[1]
+        assert tokens[0] in nodes[0].node.get_content()
+        assert tokens[1] in nodes[1].node.get_content()
 
 
 # ============================================================================
