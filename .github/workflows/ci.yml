@@ -39,7 +39,7 @@ jobs:
 
     - name: Test with pytest
       run: |
-        pytest tests/ --cov=src/raguard --cov-report=term-missing --cov-fail-under=85
+        pytest tests/ --benchmark-disable --cov=src/raguard --cov-report=term-missing --cov-fail-under=85
 
   audit:
     runs-on: ubuntu-latest
