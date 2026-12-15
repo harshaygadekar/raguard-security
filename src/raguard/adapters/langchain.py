@@ -56,6 +56,8 @@ class RAGuardLangChainCallback(BaseCallbackHandler):
         )
     """
 
+    raise_error: bool = True
+
     def __init__(
         self,
         session_id: str,
@@ -78,6 +80,8 @@ class RAGuardLangChainCallback(BaseCallbackHandler):
         **kwargs: Any,
     ) -> Any:
         """Inject canary token into each retrieved Document's page_content."""
+        if not documents:
+            return
         texts = [doc.page_content for doc in documents]
         injected = self.middleware.inject(texts, self.session_id)
 
@@ -101,9 +105,38 @@ class RAGuardLangChainCallback(BaseCallbackHandler):
                 if not self.middleware.is_safe(generation.text, self.session_id):
                     raise CanaryTokenDetected(session_id=self.session_id)
 
+    @staticmethod
+    def _extract_output_texts(outputs: Any) -> list[str]:
+        """Extract scannable output strings from str, BaseMessage, or dict outputs."""
+        if isinstance(outputs, str):
+            return [outputs]
+        content = getattr(outputs, "content", None)
+        if isinstance(content, str):
+            return [content]
+        if isinstance(content, list):
+            return [
+                item if isinstance(item, str) else str(item.get("text", ""))
+                for item in content
+                if isinstance(item, (str, dict))
+            ]
+        if isinstance(outputs, dict):
+            texts: list[str] = []
+            for key in ("answer", "result", "output", "text", "response", "content"):
+                if key not in outputs:
+                    continue
+                val = outputs[key]
+                if isinstance(val, str):
+                    texts.append(val)
+                else:
+                    val_content = getattr(val, "content", None)
+                    if isinstance(val_content, str):
+                        texts.append(val_content)
+            return texts
+        return []
+
     def on_chain_end(
         self,
-        outputs: dict[str, Any],
+        outputs: Any,
         *,
         run_id: UUID,
         parent_run_id: UUID | None = None,
@@ -111,13 +144,26 @@ class RAGuardLangChainCallback(BaseCallbackHandler):
     ) -> Any:
         """Scan chain outputs for canary token leakage.
 
-        After scanning, clears the session's tokens to prevent memory
-        accumulation in long-running services.
+        After root chain completion (``parent_run_id is None``), clears the
+        session's tokens to prevent memory accumulation in long-running
+        services.
         """
         try:
-            for key in ["answer", "result", "output", "text"]:
-                if key in outputs and isinstance(outputs[key], str):
-                    if not self.middleware.is_safe(outputs[key], self.session_id):
-                        raise CanaryTokenDetected(session_id=self.session_id)
+            for text in self._extract_output_texts(outputs):
+                if not self.middleware.is_safe(text, self.session_id):
+                    raise CanaryTokenDetected(session_id=self.session_id)
         finally:
+            if parent_run_id is None:
+                self.middleware.clear_session(self.session_id)
+
+    def on_chain_error(
+        self,
+        error: BaseException,
+        *,
+        run_id: UUID,
+        parent_run_id: UUID | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Clear session tokens when the root chain aborts with an error."""
+        if parent_run_id is None:
             self.middleware.clear_session(self.session_id)
