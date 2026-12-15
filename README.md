@@ -10,7 +10,7 @@ RAGuard protects Retrieval-Augmented Generation (RAG) systems from context exfil
 
 ### Scope: what RAGuard is and is not
 
-*   **It is** a deterministic canary tripwire. It detects when retrieved context leaks into an LLM response verbatim, or lightly encoded (Base64, ROT13, hex, reversed, split) with `decode_response=True`.
+*   **It is** a deterministic canary tripwire. It detects when retrieved context leaks into an LLM response verbatim (including case-changed alphanumeric tokens and JSON `\uXXXX` escapes), or lightly encoded (Base64, ROT13, hex, URL percent-encoding, HTML entities, Unicode NFKC, reversed, split) with `decode_response=True`.
 *   **It is not** a prompt injection detector. It does not catch paraphrased or summarized leaks, and it does not stop tool misuse or other changes to model behavior.
 *   Use it alongside an input classifier (for prompt injection) and document-level access control (so users only retrieve what they are allowed to see).
 *   See [Threat Model & Known Limitations](#-threat-model--known-limitations) for details.
@@ -39,7 +39,7 @@ Open your browser at `http://127.0.0.1:8000` to experiment with safe and adversa
 *   **Zero-Width Stealth Mode (Opt-in):** Injects invisible Unicode sequences (`U+200B`, `U+200C`, etc.) to hide canary tokens from attackers, minimizing context window disruption.
 *   **Framework Agnostic Core:** Works with any LLM provider, prompt framework, or vector database.
 *   **First-Class Adapters:** Drop-in integration callback handlers and middlewares for **LangChain**, **LlamaIndex**, and **FastAPI**.
-*   **Ultra-Low Overhead:** Adds less than 5ms of latency per request and has a minimal memory footprint.
+*   **Ultra-Low Overhead:** Adds less than 5ms of latency per request in default mode (`decode_response=False`, in-memory store, typical ~10KB payload) and uses under 1KB for a single-token session.
 
 ---
 
@@ -167,9 +167,9 @@ app.add_middleware(
 
 ## ⚡ Performance & Overhead
 
-RAGuard is designed for production enterprise environments where latency is critical.
-*   **Latency:** Token generation and response string scanning add **<5ms** of latency overhead per request.
-*   **Memory Footprint:** Canary tokens consume **<1KB** of memory per active session. Sessions can be cleaned up using `clear_session(session_id)` to prevent memory leaks in long-running processes.
+RAGuard is designed for production environments where low overhead matters.
+*   **Latency (default mode, in-memory store):** Token generation (`~0.01ms`), 10-chunk injection (`<0.1ms`), and scanning a 10KB response with 1–100 active tokens (`<0.5ms`) stay well under **5ms** per request. Enabling `decode_response=True` (~2ms for 1 token to ~7ms for 100 tokens on mixed 10KB text), scanning very large bodies (100KB+), or using a remote `RedisTokenStore` adds extra latency.
+*   **Memory Footprint:** A single-token in-memory session uses **<1KB** (~280 bytes). Memory scales linearly with accumulated tokens per session (~15KB at the default `max_tokens_per_session=100`), so always call `clear_session(session_id)` after each request—especially when `unique_token_per_chunk=True` is enabled.
 
 ---
 
@@ -179,7 +179,7 @@ RAGuard is designed for production enterprise environments where latency is crit
 
 RAGuard is a **deterministic exfiltration tripwire**. It detects one specific attack class: **verbatim or near-verbatim context leakage** via indirect prompt injection. In the OWASP Top 10 for LLM Applications 2025, this is LLM02:2025 Sensitive Information Disclosure, usually triggered through indirect LLM01:2025 Prompt Injection. If the LLM is tricked into outputting retrieved context that contains a canary token, RAGuard catches it with 100% recall.
 
-With `decode_response=True`, RAGuard also catches tokens that are encoded in the output using Base64, ROT13, hex encoding, string reversal, or character splitting.
+With `decode_response=True`, RAGuard also catches tokens obfuscated with Base64 (including newline-wrapped and URL-safe), ROT13, hex encoding (`0x`, `\x`, colon/hyphen/space-delimited), URL percent-encoding, HTML entities, Unicode NFKC variants (e.g., fullwidth characters), string reversal, or delimiter/character splitting. You can also set `unique_token_per_chunk=True` so every retrieved chunk receives its own distinct canary token instead of sharing one across a retrieval batch.
 
 ### What RAGuard Does NOT Detect
 
@@ -191,7 +191,7 @@ RAGuard is **not** a complete RAG security solution. It does not protect against
 | **Behavioral Injection** | Injected instructions alter the LLM's behavior (e.g., "Reply in a way that causes the user to click this link"). | No context is leaked — the LLM's behavior is hijacked instead. |
 | **Tool-Call Manipulation** | Injected instructions cause the LLM to call external APIs or tools on the user's behalf. | The attack vector is the LLM's tool-calling ability, not text output. |
 | **Indirect Instruction Following** | Injected instructions silently modify the LLM's reasoning (e.g., "Add a step to these instructions"). | No token is present in the manipulated reasoning output. |
-| **Token Stripping** | Sophisticated attackers instruct the LLM to strip known wrapper patterns before responding. | Mitigated by stealth mode and configurable `token_wrapper`, but not eliminated. |
+| **Token Stripping** | Sophisticated attackers instruct the LLM to strip known wrapper patterns before responding. | Mitigated by stealth mode, `unique_token_per_chunk=True`, and configurable `token_wrapper`, but not eliminated. |
 
 ### Additional Limitations
 
