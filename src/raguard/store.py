@@ -131,13 +131,14 @@ class InMemoryTokenStore:
     def add_token(self, session_id: str, token: str) -> None:
         """Store a token for a session, evicting oldest if over limit."""
         with self._lock:
-            if session_id not in self._tokens:
-                self._tokens[session_id] = []
-            self._tokens[session_id].append((time.monotonic(), token))
+            entries = self._tokens.setdefault(session_id, [])
+            entries.append((time.monotonic(), token))
             # Evict oldest tokens if over per-session limit
-            if len(self._tokens[session_id]) > self._max_tokens:
-                self._tokens[session_id] = self._tokens[session_id][-self._max_tokens :]
+            if len(entries) > self._max_tokens:
+                self._tokens[session_id] = entries[-self._max_tokens :]
             # Evict oldest session if over max-sessions limit
+            # ponytail: O(N) scan over sessions on eviction; switch to a min-heap
+            # if max_sessions exceeds ~50k under high churn.
             if (
                 self._max_sessions is not None
                 and len(self._tokens) > self._max_sessions

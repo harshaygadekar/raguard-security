@@ -94,7 +94,9 @@ def test_ttl_expiry_under_concurrent_access():
     errors: list[str] = []
 
     # Generate tokens
-    middleware.inject(["data"], session_id)
+    injected = middleware.inject(["data"], session_id)
+    token = injected[0].split("[")[-1].split("]")[0]
+    assert not middleware.is_safe(f"Leaked: {token}", session_id)
 
     # Wait for TTL to expire
     time.sleep(1.1)
@@ -104,8 +106,8 @@ def test_ttl_expiry_under_concurrent_access():
     def worker(thread_id: int) -> None:
         barrier.wait()
         try:
-            # After TTL, is_safe should return True (tokens expired)
-            assert middleware.is_safe("any response", session_id)
+            # After TTL, even the actual leaked token is expired -> returns True
+            assert middleware.is_safe(f"Leaked: {token}", session_id)
         except Exception as exc:
             errors.append(f"Thread {thread_id}: {exc}")
 

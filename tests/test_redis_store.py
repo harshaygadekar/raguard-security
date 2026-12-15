@@ -80,6 +80,31 @@ class TestRedisTokenStoreFIFO:
         assert "tok_0" not in tokens
         assert "tok_1" not in tokens
 
+    def test_evicts_oldest_reverse_lexicographical_under_same_tick(self, redis_client):
+        """Reverse-lex tokens added rapidly still evict oldest-first."""
+        store = RedisTokenStore(
+            redis_client=redis_client,
+            max_tokens_per_session=2,
+        )
+        for tok in ("tok_z", "tok_m", "tok_a"):
+            store.add_token("s_lex", tok)
+
+        tokens = store.get_tokens("s_lex")
+        assert tokens == ["tok_m", "tok_a"]
+
+    def test_decode_responses_false_decodes_bytes(self):
+        raw_client = fakeredis.FakeRedis(decode_responses=False)
+        store = RedisTokenStore(redis_client=raw_client)
+        store.add_token("s_bytes", "tok_bytes")
+        assert store.get_tokens("s_bytes") == ["tok_bytes"]
+
+    def test_key_prefix_isolates_namespaces(self, redis_client):
+        store_a = RedisTokenStore(redis_client=redis_client, key_prefix="ns_a")
+        store_b = RedisTokenStore(redis_client=redis_client, key_prefix="ns_b")
+        store_a.add_token("s1", "tok_a")
+        assert store_a.get_tokens("s1") == ["tok_a"]
+        assert store_b.get_tokens("s1") == []
+
 
 class TestRedisTokenStoreTTL:
     """TTL-based expiration of tokens."""

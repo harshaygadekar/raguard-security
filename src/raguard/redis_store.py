@@ -10,6 +10,7 @@ Requires the ``redis`` package::
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 
@@ -61,17 +62,29 @@ class RedisTokenStore:
         self._max_tokens = max_tokens_per_session
         self._ttl = token_ttl_seconds
         self._prefix = key_prefix
+        self._score_lock = threading.Lock()
+        self._last_score: float = 0.0
 
     def _key(self, session_id: str) -> str:
         return f"{self._prefix}:{session_id}"
 
+    def _next_scores(self, count: int) -> list[float]:
+        """Return strictly increasing timestamp scores for deterministic FIFO."""
+        with self._score_lock:
+            base = time.time()
+            if base <= self._last_score:
+                base = self._last_score + 1e-5
+            scores = [base + i * 1e-5 for i in range(count)]
+            self._last_score = scores[-1]
+            return scores
+
     def add_token(self, session_id: str, token: str) -> None:
         """Store a token for a session using a sorted set (score = timestamp)."""
         key = self._key(session_id)
-        now = time.time()
+        score = self._next_scores(1)[0]
 
         pipe = self._redis.pipeline()
-        pipe.zadd(key, {token: now})
+        pipe.zadd(key, {token: score})
         # Evict oldest tokens if over limit (keep only the newest N)
         pipe.zremrangebyrank(key, 0, -(self._max_tokens + 1))
         if self._ttl is not None:
@@ -83,12 +96,16 @@ class RedisTokenStore:
         key = self._key(session_id)
 
         if self._ttl is not None:
-            # Remove entries older than TTL
+            # Remove entries older than TTL and fetch remaining in one RTT
             cutoff = time.time() - self._ttl
-            self._redis.zremrangebyscore(key, "-inf", cutoff)
+            pipe = self._redis.pipeline()
+            pipe.zremrangebyscore(key, "-inf", cutoff)
+            pipe.zrange(key, 0, -1)
+            tokens = pipe.execute()[1]
+        else:
+            # Return all remaining tokens (oldest to newest)
+            tokens = self._redis.zrange(key, 0, -1)
 
-        # Return all remaining tokens (oldest to newest)
-        tokens = self._redis.zrange(key, 0, -1)
         return [t if isinstance(t, str) else t.decode("utf-8") for t in tokens]
 
     def has_token_in(self, session_id: str, text: str) -> bool:

@@ -86,7 +86,8 @@ class RAGuardConfig(BaseSettings):
         default=False,
         description=(
             "If True, is_safe() attempts common decode transforms "
-            "(Base64, ROT13, hex, reversed, character-split collapse) "
+            "(Base64, ROT13, hex, URL percent-decoding, HTML entities, "
+            "Unicode NFKC, reversed, non-alphanumeric split collapse) "
             "before scanning. Increases latency but catches encoding bypasses."
         ),
     )
@@ -126,6 +127,19 @@ class RAGuardConfig(BaseSettings):
             "CloudWatch). If False, uses standard Python log formatting."
         ),
     )
+
+    @field_validator("token_wrapper")
+    @classmethod
+    def validate_token_wrapper(cls, v: str) -> str:
+        if "{token}" not in v:
+            msg = "token_wrapper must contain '{token}' placeholder."
+            raise ValueError(msg)
+        try:
+            v.format(token="test")
+        except (KeyError, ValueError, IndexError) as exc:
+            msg = f"Invalid token_wrapper format string: {exc}"
+            raise ValueError(msg) from exc
+        return v
 
     @field_validator("injection_position")
     @classmethod
