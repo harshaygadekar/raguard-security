@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+import html
 import ipaddress
 import json
 import logging
@@ -12,11 +13,12 @@ import re
 import secrets
 import socket
 import string
+import unicodedata
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any, overload
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .config import RAGuardConfig
 from .metrics import RAGuardMetrics, _MetricsCollector
@@ -24,15 +26,72 @@ from .store import InMemoryTokenStore, TokenStore
 
 logger = logging.getLogger(__name__)
 
+_ZW_CHARS = ("\u200b", "\u200c", "\u200d", "\ufeff")
+_ZW_CHAR_SET = frozenset(_ZW_CHARS)
+
 # ponytail: caps regex decode work per response; raise or stream-scan if needed
-_MAX_DECODE_SPANS = 50
+_MAX_DECODE_SPANS = 200
 _B64_SPAN_RE = re.compile(r"[A-Za-z0-9+/_-]{12,}={0,2}")
+_B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/_-]{4,}={0,2}$")
 _HEX_SPAN_RE = re.compile(
     r"(?<![0-9a-fA-F])"
-    r"(?:[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2}){7,}|(?:[0-9a-fA-F]{2}){8,})"
+    r"(?:"
+    r"(?:0[xX]|\\x)[0-9a-fA-F]{2}(?:(?:[:,;\-]\s*|\s+)?(?:0[xX]|\\x)[0-9a-fA-F]{2}){7,}"
+    r"|[0-9a-fA-F]{2}(?:(?:[:,;\-]\s*|\s+)[0-9a-fA-F]{2}){7,}"
+    r"|(?:[0-9a-fA-F]{2}){8,}"
+    r")"
     r"(?![0-9a-fA-F])"
 )
+_HEX_STRIP_RE = re.compile(r"(?:0[xX]|\\x|[\s:,;\-])+")
 _WS_RE = re.compile(r"\s+")
+_NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
+_JSON_UNICODE_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _looks_like_prose(span: str) -> bool:
+    """Return True for plain prose/snake/kebab words unlikely to be Base64."""
+    if span.endswith("="):
+        return False
+    if span.isalpha():
+        return span.islower() or span.isupper() or span.istitle()
+    stripped = span.replace("_", "").replace("-", "")
+    return bool(stripped) and stripped.isalpha() and stripped.islower()
+
+
+def _unescape_json_unicode(text: str) -> str:
+    """Decode BMP \\uXXXX escapes (skipping surrogates) for JSON scan parity."""
+
+    def _repl(match: re.Match[str]) -> str:
+        cp = int(match.group(1), 16)
+        if 0xD800 <= cp <= 0xDFFF:
+            return match.group(0)
+        return chr(cp)
+
+    return _JSON_UNICODE_ESC_RE.sub(_repl, text)
+
+
+def _contains_any_token(text: str, tokens: list[str]) -> bool:
+    """Check if any token matches text (exact, case-folded ASCII, or \\uXXXX)."""
+    if any(token in text for token in tokens):
+        return True
+
+    alnum_tokens = [t for t in tokens if t.isascii() and t.isalnum()]
+    if alnum_tokens:
+        text_lower = text.lower()
+        if any(t.lower() in text_lower for t in alnum_tokens):
+            return True
+
+    if "\\u" in text:
+        unescaped = _unescape_json_unicode(text)
+        if unescaped != text:
+            if any(token in unescaped for token in tokens):
+                return True
+            if alnum_tokens:
+                unescaped_lower = unescaped.lower()
+                if any(t.lower() in unescaped_lower for t in alnum_tokens):
+                    return True
+
+    return False
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -112,10 +171,8 @@ class CanaryMiddleware:
         called multiple times for the same session.
         """
         if self.config.stealth_mode:
-            # Zero-width space (U+200B) and Zero-width non-joiner (U+200C)
-            zw_chars = ["\u200b", "\u200c", "\u200d", "\ufeff"]
             token = "".join(
-                secrets.choice(zw_chars) for _ in range(self.config.token_length)
+                secrets.choice(_ZW_CHARS) for _ in range(self.config.token_length)
             )
         else:
             alphabet = string.ascii_letters + string.digits
@@ -156,6 +213,16 @@ class CanaryMiddleware:
             return [self._format_injection(chunk, token) for chunk in chunks]
         return self._format_injection(chunks, token)
 
+    def _scan_text(self, response: str, tokens: list[str]) -> bool:
+        """Return True if any token is detected in response (or decoded variants)."""
+        if _contains_any_token(response, tokens):
+            return True
+        if self.config.decode_response:
+            for candidate in self._decode_candidates(response):
+                if _contains_any_token(candidate, tokens):
+                    return True
+        return False
+
     def is_safe(self, response: str, session_id: str) -> bool:
         """Check if the response contains any canary token for this session.
 
@@ -175,85 +242,138 @@ class CanaryMiddleware:
         if not tokens:
             return True  # No token generated for this session, assume safe
 
-        # Check for presence of any token (handling both alphanumeric and zero-width)
-        for token in tokens:
-            if token in response:
-                self._trigger_alert(session_id, response)
-                self._metrics.record_scan_blocked()
-                return False
-
-        # Optional: check decoded variants for encoding bypass detection
-        if self.config.decode_response:
-            candidates = self._decode_candidates(response)
-            for candidate in candidates:
-                for token in tokens:
-                    if token in candidate:
-                        self._trigger_alert(session_id, response)
-                        self._metrics.record_scan_blocked()
-                        return False
+        if self._scan_text(response, tokens):
+            self._trigger_alert(session_id, response)
+            self._metrics.record_scan_blocked()
+            return False
 
         self._metrics.record_scan_safe()
         return True
 
-    def _decode_candidates(self, text: str) -> list[str]:
-        """Generate decoded variants of response text for bypass detection."""
-        candidates: list[str] = []
-
-        # Base64 (including urlsafe -_ and whitespace-wrapped spans)
+    def _decode_b64_sources(
+        self, sources: list[tuple[str, tuple[int, ...]]]
+    ) -> list[str]:
+        """Extract and decode Base64 spans from candidate text sources."""
+        out: list[str] = []
         seen_b64: set[str] = set()
-        ws_stripped = _WS_RE.sub("", text)
-        sources = (text, ws_stripped) if ws_stripped != text else (text,)
-        for src in sources:
+        for src, offsets in sources:
             for match in _B64_SPAN_RE.finditer(src):
                 if len(seen_b64) >= _MAX_DECODE_SPANS:
                     break
                 span = match.group(0)
-                if span in seen_b64:
+                if span in seen_b64 or _looks_like_prose(span):
                     continue
                 seen_b64.add(span)
-                if len(span) % 4 == 1:
-                    span = span[:-1]
-                padded = span + "=" * (-len(span) % 4)
-                try:
-                    decoded = base64.b64decode(
-                        padded.replace("-", "+").replace("_", "/"), validate=True
-                    ).decode("utf-8", errors="ignore")
+                for offset in offsets:
+                    sub = span[offset:]
+                    if len(sub) < 12:
+                        continue
+                    if len(sub) % 4 == 1:
+                        sub = sub[:-1]
+                    padded = sub + "=" * (-len(sub) % 4)
+                    try:
+                        decoded = base64.b64decode(
+                            padded.replace("-", "+").replace("_", "/"), validate=True
+                        ).decode("utf-8", errors="ignore")
+                    except Exception:
+                        continue
                     if decoded:
-                        candidates.append(decoded)
-                except Exception:
-                    pass
+                        out.append(decoded)
+                        rev_d = decoded[::-1]
+                        if rev_d != decoded:
+                            out.append(rev_d)
             if len(seen_b64) >= _MAX_DECODE_SPANS:
                 break
+        return out
 
-        # ROT13 (always cheap — single-pass substitution)
-        try:
-            candidates.append(codecs.decode(text, "rot_13"))
-        except Exception:
-            pass
-
-        # Hex pairs (contiguous or whitespace-separated; avoids nibble misalignment
-        # from odd-length hex-looking prose words like "a").
-        # ponytail: unspaced odd-length hex prefix glued to payload is not realigned.
+    def _decode_hex_text(self, text: str) -> list[str]:
+        """Extract and decode hex byte spans from text."""
+        out: list[str] = []
         hex_count = 0
         for match in _HEX_SPAN_RE.finditer(text):
             if hex_count >= _MAX_DECODE_SPANS:
                 break
             hex_count += 1
-            hex_str = _WS_RE.sub("", match.group(0))
+            hex_str = _HEX_STRIP_RE.sub("", match.group(0))
             try:
                 decoded = bytes.fromhex(hex_str).decode("utf-8", errors="ignore")
-                if decoded:
-                    candidates.append(decoded)
             except Exception:
-                pass
+                continue
+            if decoded:
+                out.append(decoded)
+                rev_d = decoded[::-1]
+                if rev_d != decoded:
+                    out.append(rev_d)
+        return out
 
-        # Reversed (always cheap — single slice)
-        candidates.append(text[::-1])
+    def _decode_candidates(self, text: str) -> list[str]:
+        """Generate decoded variants of response text for bypass detection."""
+        candidates: list[str] = []
 
-        # Character-split collapse (remove spaces between chars)
-        collapsed = text.replace(" ", "")
-        if collapsed != text:
+        # Canonicalize Unicode (NFKC), URL percent-encoding, and HTML entities
+        canonical = text if text.isascii() else unicodedata.normalize("NFKC", text)
+        if "%" in canonical:
+            unquoted = unquote(canonical)
+            if "%" in unquoted and unquoted != canonical:
+                unquoted = unquote(unquoted)
+            canonical = unquoted
+        if "&" in canonical:
+            canonical = html.unescape(canonical)
+        if canonical != text:
+            candidates.append(canonical)
+
+        reversed_text = canonical[::-1]
+
+        # Base64: direct text, multi-line Base64 blocks, whitespace-stripped
+        # (with 4-offset alignment), and reversed text (catches b64(tok)[::-1]).
+        b64_sources: list[tuple[str, tuple[int, ...]]] = [(canonical, (0,))]
+        if "\n" in canonical:
+            grouped: list[str] = []
+            buf: list[str] = []
+            for line in canonical.splitlines():
+                sline = line.strip()
+                if _B64_LINE_RE.match(sline) and not _looks_like_prose(sline):
+                    buf.append(sline)
+                else:
+                    if len(buf) >= 2:
+                        grouped.append("".join(buf))
+                    buf.clear()
+            if len(buf) >= 2:
+                grouped.append("".join(buf))
+            for block in grouped:
+                b64_sources.append((block, (0,)))
+
+        ws_stripped = _WS_RE.sub("", canonical)
+        if ws_stripped != canonical:
+            b64_sources.append((ws_stripped, (0, 1, 2, 3)))
+        b64_sources.append((reversed_text, (0,)))
+
+        candidates.extend(self._decode_b64_sources(b64_sources))
+
+        # ROT13 (and ROT13+reversed)
+        try:
+            rot13 = codecs.decode(canonical, "rot_13")
+            candidates.append(rot13)
+            candidates.append(rot13[::-1])
+        except Exception:
+            pass
+
+        # Hex (contiguous, delimited, 0x-prefixed, \x-escaped, and reversed)
+        candidates.extend(self._decode_hex_text(canonical))
+        candidates.extend(self._decode_hex_text(reversed_text))
+
+        # Reversed
+        candidates.append(reversed_text)
+
+        # Character-split collapse (strip spaces, tabs, newlines, punctuation, markdown)
+        collapsed = _NON_ALNUM_RE.sub("", canonical)
+        if collapsed and collapsed != canonical:
             candidates.append(collapsed)
+
+        if self.config.stealth_mode:
+            zw_only = "".join(c for c in canonical if c in _ZW_CHAR_SET)
+            if zw_only and zw_only != canonical:
+                candidates.append(zw_only)
 
         return candidates
 
@@ -423,21 +543,10 @@ class CanaryMiddleware:
         if not tokens:
             return True
 
-        for token in tokens:
-            if token in response:
-                await self._trigger_alert_async(session_id, response)
-                self._metrics.record_scan_blocked()
-                return False
-
-        # Check decoded variants for encoding bypass detection
-        if self.config.decode_response:
-            candidates = self._decode_candidates(response)
-            for candidate in candidates:
-                for token in tokens:
-                    if token in candidate:
-                        await self._trigger_alert_async(session_id, response)
-                        self._metrics.record_scan_blocked()
-                        return False
+        if self._scan_text(response, tokens):
+            await self._trigger_alert_async(session_id, response)
+            self._metrics.record_scan_blocked()
+            return False
 
         self._metrics.record_scan_safe()
         return True
