@@ -341,6 +341,49 @@ def test_json_unicode_escapes_detected():
     assert mw_alpha.is_safe(f'{{"out": "{escaped_alnum}"}}', "json_alnum") is False
 
 
+def test_unique_token_per_chunk_core():
+    """unique_token_per_chunk gives each chunk its own token and skips empty lists."""
+    mw = CanaryMiddleware(config=RAGuardConfig(unique_token_per_chunk=True))
+    assert mw.inject([], "empty_s") == []
+    assert mw._store.get_tokens("empty_s") == []
+    assert mw.metrics.tokens_generated == 0
+
+    chunks = mw.inject(["chunk A", "chunk B", "chunk C"], "multi_s")
+    tokens = mw._store.get_tokens("multi_s")
+    assert len(tokens) == 3
+    assert len(set(tokens)) == 3
+    for chunk, tok in zip(chunks, tokens, strict=True):
+        assert tok in chunk
+    assert mw.is_safe(f"Leak from second: {tokens[1]}", "multi_s") is False
+
+
+def test_unique_token_per_chunk_fail_open():
+    """Store failure during multi-token inject respects fail_open=True."""
+
+    class _BoomStore:
+        def add_token(self, session_id, token):
+            raise RuntimeError("boom")
+
+        def add_tokens(self, session_id, tokens):
+            raise RuntimeError("boom")
+
+        def get_tokens(self, session_id):
+            return []
+
+        def has_token_in(self, session_id, text):
+            return False
+
+        def clear_session(self, session_id):
+            pass
+
+    mw = CanaryMiddleware(
+        config=RAGuardConfig(unique_token_per_chunk=True, fail_open=True),
+        store=_BoomStore(),
+    )
+    assert mw.inject(["a", "b"], "s1") == ["a", "b"]
+    assert mw.metrics.tokens_generated == 0
+
+
 def test_token_wrapper_validation():
     """token_wrapper rejects missing {token} and unescaped braces."""
     from pydantic import ValidationError

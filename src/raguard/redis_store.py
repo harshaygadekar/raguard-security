@@ -80,11 +80,17 @@ class RedisTokenStore:
 
     def add_token(self, session_id: str, token: str) -> None:
         """Store a token for a session using a sorted set (score = timestamp)."""
+        self.add_tokens(session_id, [token])
+
+    def add_tokens(self, session_id: str, tokens: list[str]) -> None:
+        """Store multiple tokens for a session in a single Redis pipeline."""
+        if not tokens:
+            return
         key = self._key(session_id)
-        score = self._next_scores(1)[0]
+        scores = self._next_scores(len(tokens))
 
         pipe = self._redis.pipeline()
-        pipe.zadd(key, {token: score})
+        pipe.zadd(key, dict(zip(tokens, scores, strict=True)))
         # Evict oldest tokens if over limit (keep only the newest N)
         pipe.zremrangebyrank(key, 0, -(self._max_tokens + 1))
         if self._ttl is not None:

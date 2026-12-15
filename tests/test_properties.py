@@ -91,6 +91,20 @@ def test_inject_output_always_contains_token(chunks: list[str]):
         assert token in chunk
 
 
+@given(chunks=st.lists(st.text(min_size=1, max_size=80), min_size=1, max_size=8))
+@settings(max_examples=100)
+def test_unique_token_per_chunk_property(chunks: list[str]):
+    """unique_token_per_chunk=True creates one distinct token per chunk."""
+    mw = CanaryMiddleware(config=RAGuardConfig(unique_token_per_chunk=True))
+    sid = "prop_unique"
+    result = mw.inject(chunks, sid)
+    tokens = mw._store.get_tokens(sid)
+    assert len(tokens) == len(chunks)
+    assert len(set(tokens)) == len(chunks)
+    for chunk_out, tok in zip(result, tokens, strict=True):
+        assert tok in chunk_out
+
+
 @given(
     prose=st.text(
         alphabet=string.ascii_lowercase + " ",

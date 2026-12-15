@@ -376,3 +376,31 @@ class TestSSEJsonAndHardening:
             assert mw._store.get_tokens("s_abort") == []
 
         asyncio.run(_run())
+
+    def test_unique_token_per_chunk_fastapi_inject(self):
+        """FastAPI inject with unique_token_per_chunk=True assigns distinct tokens."""
+        mw = CanaryMiddleware(config=RAGuardConfig(unique_token_per_chunk=True))
+
+        async def retrieve(request):
+            return JSONResponse({"docs": ["Doc A", "Doc B"], "id": "doc-1"})
+
+        app = Starlette(routes=[Route("/ret", retrieve)])
+        app.add_middleware(
+            RAGuardFastAPIMiddleware,
+            middleware=mw,
+            inject_paths=[r"^/ret"],
+            inject_fields=("docs",),
+        )
+        client = TestClient(app)
+        resp = client.get("/ret", headers=SID)
+        assert resp.status_code == 200
+
+        header_tokens = resp.headers["x-canary-token"].split(",")
+        store_tokens = mw._store.get_tokens("s1")
+        assert len(header_tokens) == 2
+        assert len(set(header_tokens)) == 2
+        assert header_tokens == store_tokens
+        data = resp.json()
+        assert data["id"] == "doc-1"
+        assert store_tokens[0] in data["docs"][0]
+        assert store_tokens[1] in data["docs"][1]

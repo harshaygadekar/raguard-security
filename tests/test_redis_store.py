@@ -92,18 +92,22 @@ class TestRedisTokenStoreFIFO:
         tokens = store.get_tokens("s_lex")
         assert tokens == ["tok_m", "tok_a"]
 
+    def test_add_tokens_batch_and_key_prefix(self, redis_client):
+        store_a = RedisTokenStore(
+            redis_client=redis_client, max_tokens_per_session=3, key_prefix="ns_a"
+        )
+        store_b = RedisTokenStore(
+            redis_client=redis_client, max_tokens_per_session=3, key_prefix="ns_b"
+        )
+        store_a.add_tokens("s1", ["t4", "t3", "t2", "t1"])
+        assert store_a.get_tokens("s1") == ["t3", "t2", "t1"]
+        assert store_b.get_tokens("s1") == []
+
     def test_decode_responses_false_decodes_bytes(self):
         raw_client = fakeredis.FakeRedis(decode_responses=False)
         store = RedisTokenStore(redis_client=raw_client)
         store.add_token("s_bytes", "tok_bytes")
         assert store.get_tokens("s_bytes") == ["tok_bytes"]
-
-    def test_key_prefix_isolates_namespaces(self, redis_client):
-        store_a = RedisTokenStore(redis_client=redis_client, key_prefix="ns_a")
-        store_b = RedisTokenStore(redis_client=redis_client, key_prefix="ns_b")
-        store_a.add_token("s1", "tok_a")
-        assert store_a.get_tokens("s1") == ["tok_a"]
-        assert store_b.get_tokens("s1") == []
 
 
 class TestRedisTokenStoreTTL:

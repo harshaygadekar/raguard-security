@@ -194,7 +194,12 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
             )
 
         try:
-            token = self.raguard.generate_token(session_id)
+            if self.raguard.config.unique_token_per_chunk:
+                if not slots:
+                    return self._rebuild_response(response, body)
+                tokens = self.raguard._generate_tokens(session_id, len(slots))
+            else:
+                tokens = [self.raguard.generate_token(session_id)]
         except Exception:
             if not self.raguard.config.fail_open:
                 raise
@@ -205,21 +210,34 @@ class RAGuardFastAPIMiddleware(BaseHTTPMiddleware):
             )
             return self._rebuild_response(response, body)
 
-        for container, key_or_idx in slots:
-            container[key_or_idx] = self.raguard._format_injection(
-                container[key_or_idx], token
-            )
+        if self.raguard.config.unique_token_per_chunk:
+            for (container, key_or_idx), tok in zip(slots, tokens, strict=True):
+                container[key_or_idx] = self.raguard._format_injection(
+                    container[key_or_idx], tok
+                )
+        else:
+            single_token = tokens[0]
+            for container, key_or_idx in slots:
+                container[key_or_idx] = self.raguard._format_injection(
+                    container[key_or_idx], single_token
+                )
 
         modified_body = json.dumps(data).encode("utf-8")
         headers = dict(response.headers)
         # HTTP headers are latin-1; omit header for non-latin-1 (stealth) tokens.
         # ponytail: skip header rather than inventing a custom encoding.
-        try:
-            token.encode("latin-1")
-        except UnicodeEncodeError:
-            pass
-        else:
-            headers["x-canary-token"] = token
+        latin1_tokens: list[str] = []
+        for tok in tokens:
+            try:
+                tok.encode("latin-1")
+            except UnicodeEncodeError:
+                pass
+            else:
+                latin1_tokens.append(tok)
+        if len(latin1_tokens) == 1:
+            headers["x-canary-token"] = latin1_tokens[0]
+        elif len(latin1_tokens) > 1:
+            headers["x-canary-token"] = ",".join(latin1_tokens)
         # Remove content-length since body size changed
         headers.pop("content-length", None)
 

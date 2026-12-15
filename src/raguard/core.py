@@ -163,6 +163,32 @@ class CanaryMiddleware:
         """Return a snapshot of operational counters."""
         return self._metrics.snapshot()
 
+    def _new_token_value(self) -> str:
+        """Create a new random canary token string without persisting it."""
+        if self.config.stealth_mode:
+            return "".join(
+                secrets.choice(_ZW_CHARS) for _ in range(self.config.token_length)
+            )
+        alphabet = string.ascii_letters + string.digits
+        return "".join(
+            secrets.choice(alphabet) for _ in range(self.config.token_length)
+        )
+
+    def _generate_tokens(self, session_id: str, count: int) -> list[str]:
+        """Generate and persist ``count`` canary tokens for a session."""
+        if count <= 0:
+            return []
+        tokens = [self._new_token_value() for _ in range(count)]
+        add_batch = getattr(self._store, "add_tokens", None)
+        if callable(add_batch):
+            add_batch(session_id, tokens)
+        else:
+            for token in tokens:
+                self._store.add_token(session_id, token)
+        for _ in tokens:
+            self._metrics.record_token_generated()
+        return tokens
+
     def generate_token(self, session_id: str) -> str:
         """Generate a unique token for a session.
 
@@ -170,16 +196,7 @@ class CanaryMiddleware:
         token list. This supports multi-retrieval scenarios where inject() is
         called multiple times for the same session.
         """
-        if self.config.stealth_mode:
-            token = "".join(
-                secrets.choice(_ZW_CHARS) for _ in range(self.config.token_length)
-            )
-        else:
-            alphabet = string.ascii_letters + string.digits
-            token = "".join(
-                secrets.choice(alphabet) for _ in range(self.config.token_length)
-            )
-
+        token = self._new_token_value()
         self._store.add_token(session_id, token)
         self._metrics.record_token_generated()
         return token
@@ -198,7 +215,28 @@ class CanaryMiddleware:
     def inject(self, chunks: list[str], session_id: str) -> list[str]: ...
 
     def inject(self, chunks: str | list[str], session_id: str) -> str | list[str]:
-        """Inject the canary token into the retrieved chunks."""
+        """Inject canary token(s) into the retrieved chunks."""
+        if isinstance(chunks, list):
+            if not chunks:
+                return []
+            count = len(chunks) if self.config.unique_token_per_chunk else 1
+            try:
+                tokens = self._generate_tokens(session_id, count)
+            except Exception:
+                if not self.config.fail_open:
+                    raise
+                logger.warning(
+                    "RAGuard: Store error during inject — returning unmodified chunks",
+                    exc_info=True,
+                )
+                return chunks
+            if self.config.unique_token_per_chunk:
+                return [
+                    self._format_injection(chunk, tok)
+                    for chunk, tok in zip(chunks, tokens, strict=True)
+                ]
+            return [self._format_injection(chunk, tokens[0]) for chunk in chunks]
+
         try:
             token = self.generate_token(session_id)
         except Exception:
@@ -209,8 +247,6 @@ class CanaryMiddleware:
                 exc_info=True,
             )
             return chunks
-        if isinstance(chunks, list):
-            return [self._format_injection(chunk, token) for chunk in chunks]
         return self._format_injection(chunks, token)
 
     def _scan_text(self, response: str, tokens: list[str]) -> bool:
